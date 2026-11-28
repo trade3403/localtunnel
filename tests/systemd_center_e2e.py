@@ -36,7 +36,7 @@ def main():
     state_path = Path("/var/lib") / state
     if unit_path.exists() or state_path.exists() or subprocess.run(["id", user], capture_output=True).returncode == 0:
         raise RuntimeError("fixture collision")
-    with tempfile.TemporaryDirectory(prefix="lt-service-", dir="/opt") as temp:
+    with tempfile.TemporaryDirectory(prefix="lt-service-", dir="/var/lib") as temp:
         root = Path(temp)
         root.chmod(0o755)
         store = root / "versions"
