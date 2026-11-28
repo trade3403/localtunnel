@@ -147,7 +147,7 @@ struct Overview{
     reclaimed_at:Option<i64>,retired_at:Option<i64>,auto_state:Option<String>,auto_entitlement_revision:Option<i64>,
     source_id:Option<String>,successor_id:Option<String>,lineage_epoch:i64,
     budget_entitlement_revision:Option<i64>,monthly_bytes:Option<i64>,connection_slots:Option<i64>,rate_bytes_per_second:Option<i64>,month_utc:Option<String>,
-    cancellable:bool,
+    cancellable:bool,auto_enable_revision:Option<i64>,auto_revocable:bool,
 }
 /// Owner-only snapshot, including historical records. A claimed lease is
 /// authorization evidence, not process liveness or a successful data probe.
@@ -178,8 +178,14 @@ async fn overview(State(pool):State<SqlitePool>,headers:HeaderMap,Query(c):Query
       parent.source_id,child.successor_id,coalesce(parent.lineage_epoch,1) AS lineage_epoch,
       b.entitlement_revision AS budget_entitlement_revision,b.monthly_bytes,b.connection_slots,b.rate_bytes_per_second,b.month_utc,
       CASE WHEN a.state='reserved' AND a.generation=1 AND b.allocation_id IS NULL AND g.id IS NULL AND bg.id IS NULL
-      AND NOT EXISTS(SELECT 1 FROM runtime_requests rr WHERE rr.mapping_id=a.mapping_id) THEN 1 ELSE 0 END AS cancellable
+      AND NOT EXISTS(SELECT 1 FROM runtime_requests rr WHERE rr.mapping_id=a.mapping_id) THEN 1 ELSE 0 END AS cancellable,
+      CASE WHEN a.state='reserved' AND a.generation IN (2,3) AND i.execution_opt_in=1 AND i.claimed_at IS NOT NULL
+        AND opt.source_id IS NULL AND child.source_id IS NULL AND e.state='active'
+        AND (e.expires_at IS NULL OR e.expires_at>unixepoch()) THEN e.revision END AS auto_enable_revision,
+      CASE WHEN opt.source_id IS NOT NULL AND opt.cancelled_at IS NULL AND child.source_id IS NULL THEN 1 ELSE 0 END AS auto_revocable
       FROM relay_allocations a JOIN nodes n ON n.id=a.node_id
+      LEFT JOIN tenants t ON t.owner_id=a.owner_id
+      LEFT JOIN tenant_entitlements e ON e.tenant_id=t.id
       LEFT JOIN mappings m ON m.id=a.live_mapping_id AND m.owner_id=a.owner_id
       LEFT JOIN relay_grants g ON g.allocation_id=a.id
       LEFT JOIN relay_budget_previews b ON b.allocation_id=a.id

@@ -58,7 +58,7 @@ async function readTraffic(id:string){
 }
 const deviceStatus = ref<Record<string,unknown>|null>(null)
 const create = reactive({device_id:'',node_id:'',domain_id:'',protocol:'http',local_port:8080,bind_port:20000})
-type AllocationOverview={cancellable:boolean;id:string;mapping_id:string;node_id:string;node_name:string;generation:number;node_generation:number;bind_port:number;state:string;protocol:string|null;local_port:number|null;grant_kind:string|null;expires_at:number|null;authorization_state:string;failure_reason:string|null;failure_at:number|null;fenced_at:number|null;cleanup_at:number|null;reclaimed_at:number|null;retired_at:number|null;auto_state:string|null;source_id:string|null;successor_id:string|null;lineage_epoch:number;monthly_bytes:number|null;connection_slots:number|null;rate_bytes_per_second:number|null;month_utc:string|null}
+type AllocationOverview={cancellable:boolean;grant_id:string|null;auto_enable_revision:number|null;auto_entitlement_revision:number|null;auto_revocable:boolean;id:string;mapping_id:string;node_id:string;node_name:string;generation:number;node_generation:number;bind_port:number;state:string;protocol:string|null;local_port:number|null;grant_kind:string|null;expires_at:number|null;authorization_state:string;failure_reason:string|null;failure_at:number|null;fenced_at:number|null;cleanup_at:number|null;reclaimed_at:number|null;retired_at:number|null;auto_state:string|null;source_id:string|null;successor_id:string|null;lineage_epoch:number;monthly_bytes:number|null;connection_slots:number|null;rate_bytes_per_second:number|null;month_utc:string|null}
 const allocations=ref<AllocationOverview[]>([])
 const allocationAfter=ref<string|null>(null)
 type AllocationInput={device_id:string;node_id:string|null;protocol:string;local_port:number;bind_port:number}
@@ -99,6 +99,17 @@ async function cancelAllocation(row:AllocationOverview){await run(async()=>{
   if(!row.cancellable)return
   await send('/allocations/'+row.id+'/cancel','POST',{expected_generation:row.generation})
   await refreshAllocationPage();notice.value='分配已取消，历史记录保留'
+})}
+async function setAutoFailover(row:AllocationOverview,enabled:boolean){await run(async()=>{
+  const revision=enabled?row.auto_enable_revision:row.auto_entitlement_revision
+  if(!row.grant_id||revision===null||(enabled?row.auto_enable_revision===null:!row.auto_revocable))return
+  const response=await send<{scope:string;executable:boolean;opt_in:{source_id:string;grant_id:string;entitlement_revision:number;cancelled_at:number|null}}>('/allocations/'+row.id+'/auto-failover','POST',
+    {grant_id:row.grant_id,expected_entitlement_revision:revision,enabled})
+  if(response.scope!=='automatic_successor_reservation_only'||response.executable!==false||
+    response.opt_in.source_id!==row.id||response.opt_in.grant_id!==row.grant_id||response.opt_in.entitlement_revision!==revision||
+    (response.opt_in.cancelled_at===null)!==enabled)throw Error('unexpected auto failover response')
+  await refreshAllocationPage()
+  notice.value=enabled?'自动切换预留已授权（不启动转发）':'自动切换预留已永久撤销'
 })}
 const allocationLabels:Record<string,string>={retired:'已退役',fenced:'已隔离',cancelled:'已取消',not_issued:'未签发许可',revoked:'许可已撤销',expired:'许可已到期',claimed:'已领取许可',pending_claim:'等待领取',issued:'已签发许可'}
 const failureLabels:Record<string,string>={node_disabled:'节点停用',identity_unavailable:'节点身份不可用',heartbeat_stale:'心跳失效'}
@@ -306,10 +317,18 @@ onBeforeUnmount(clearPair)
               <a-table-column title="隔离与回收"><template #default="{record}"><div>隔离 {{nodeTime(record.fenced_at)}}</div><div>清理 {{nodeTime(record.cleanup_at)}}</div><div>回收 {{nodeTime(record.reclaimed_at)}}</div><div>退役 {{nodeTime(record.retired_at)}}</div></template></a-table-column>
               <a-table-column title="切换链路"><template #default="{record}"><div>链路代际 {{record.lineage_epoch}}</div><div class="small">自动预留 {{record.auto_state==='enabled'?'已授权':record.auto_state==='cancelled'?'已撤销':'未授权'}}</div><div v-if="record.source_id" class="wrap-code">来源 {{record.source_id}}</div><div v-if="record.successor_id" class="wrap-code">替代 {{record.successor_id}}</div></template></a-table-column>
               <a-table-column title="有限预算"><template #default="{record}"><template v-if="record.monthly_bytes!==null"><div>{{record.monthly_bytes}} B / {{record.month_utc}}</div><div>{{record.rate_bytes_per_second}} B/s · {{record.connection_slots}} 槽</div></template><span v-else>—</span></template></a-table-column>
-              <a-table-column title="操作" fixed="right" :width="140"><template #default="{record}">
+              <a-table-column title="操作" fixed="right" :width="186"><template #default="{record}">
                 <a-popconfirm v-if="record.cancellable" title="确认取消尚未授权的分配？" ok-text="确认取消" cancel-text="返回" @confirm="cancelAllocation(record)">
                   <a-button size="small" danger :disabled="busy">取消分配</a-button>
                 </a-popconfirm><span v-else class="muted small">不可直接取消</span>
+                <div v-if="record.auto_enable_revision!==null||record.auto_revocable" style="margin-top:8px">
+                  <a-popconfirm v-if="record.auto_enable_revision!==null" title="授权自动预留？旧分配必须完成可信退役，另占月流量，不启动转发。" ok-text="确认授权" cancel-text="返回" @confirm="setAutoFailover(record,true)">
+                    <a-button size="small" :disabled="busy">授权自动预留</a-button>
+                  </a-popconfirm>
+                  <a-popconfirm v-else-if="record.auto_revocable" title="永久撤销此分配的自动预留授权？撤销后不可重新授权。" ok-text="确认撤销" cancel-text="返回" @confirm="setAutoFailover(record,false)">
+                    <a-button size="small" danger :disabled="busy">撤销自动预留</a-button>
+                  </a-popconfirm>
+                </div>
               </template></a-table-column>
             </a-table>
             <div class="cursor-footer"><span data-testid="allocations-count">已加载 {{allocations.length}} 条</span><a-button v-if="allocationAfter!==null" :disabled="busy" @click="run(()=>loadAllocations(true))">加载更多</a-button></div>

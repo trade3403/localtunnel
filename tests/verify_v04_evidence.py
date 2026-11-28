@@ -276,6 +276,7 @@ REQUIRED["management-v08"] = {
         "real_browser_node_overview_and_refresh",
         "real_browser_allocation_overview_history",
         "real_browser_allocation_create_cancel_conflict",
+        "real_browser_auto_failover_opt_in_and_irreversible_cancel",
     ],
     "tcp-preview.json": [
         "real_tcp_scoped_queue_and_cancel",

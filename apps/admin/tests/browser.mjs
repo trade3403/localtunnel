@@ -459,6 +459,63 @@ with sqlite3.connect(sys.argv[1]) as db:
   await page.locator('.ant-popover:visible').getByRole('button',{name:'确认取消',exact:true}).click()
   await createdRow.getByText('已取消',{exact:true}).waitFor()
   report.real_browser_allocation_create_cancel_conflict=true
+  stage='browser auto failover authorization'
+  // Real finite TCP permission and claim through the loopback API.
+  // This fixture only claims authorization, it does not start a process.
+  // The independent TLS integration suite exercises actual guarded Noise.
+  const ownerPost=async(path,data,status)=>{
+    const r=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/'+path,{method:'POST',
+      headers:{Authorization:adminBearer,'Content-Type':'application/json'},body:JSON.stringify(data)})
+    assert.equal(r.status,status,'owner operation '+path.split('/').at(-1))
+    return r.json()
+  }
+  await beatAgain()
+  const finite=await ownerPost('allocations',{...allocationSpec,request_key:randomBytes(16).toString('hex')},201)
+  const revision=renewed.revision
+  const prefix='allocations/'+finite.id
+  const expected={expected_generation:1,expected_mapping_revision:finite.mapping_revision,expected_entitlement_revision:revision}
+  await ownerPost(prefix+'/budget-preview',{...expected,rate_bytes_per_second:65536,monthly_bytes:4096,connection_slots:1},201)
+  const {grant}=await ownerPost(prefix+'/budget-grant',expected,201)
+  await ownerPost(prefix+'/budget-start-intent',{grant_id:grant.id,expected_generation:2,relay_port:39999},201)
+  const claim=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/relay/budget-start-claim',{method:'POST',
+    headers:{Authorization:'Bearer '+nodeCredential.stdout.trim(),'Content-Type':'application/json'},
+    body:JSON.stringify({protocol_version:1,grant_id:grant.id,allocation_id:finite.id,mapping_id:finite.mapping_id,
+      mapping_revision:finite.mapping_revision,node_id:localNode,node_generation:finite.node_generation,generation:2,
+      relay_port:39999,nonce:randomBytes(16).toString('hex')})})
+  assert.equal(claim.status,200)
+  assert.equal((await claim.json()).executable,true)
+  await page.getByRole('button',{name:'刷新数据'}).click()
+  const finiteRow=page.getByTestId('allocation-overview').getByRole('row').filter({hasText:finite.id})
+  await finiteRow.getByRole('button',{name:'授权自动预留',exact:true}).click()
+  await page.locator('.ant-popover:visible').getByRole('button',{name:'确认授权',exact:true}).click()
+  await finiteRow.getByText('自动预留 已授权',{exact:true}).waitFor()
+  await page.getByText('自动切换预留已授权（不启动转发）',{exact:true}).waitFor()
+  await finiteRow.getByRole('button',{name:'撤销自动预留',exact:true}).click()
+  await page.locator('.ant-popover:visible').getByRole('button',{name:'确认撤销',exact:true}).click()
+  await finiteRow.getByText('自动预留 已撤销',{exact:true}).waitFor()
+  await finiteRow.getByRole('button',{name:'授权自动预留',exact:true}).waitFor({state:'hidden'})
+  await finiteRow.getByRole('button',{name:'撤销自动预留',exact:true}).waitFor({state:'hidden'})
+  const list=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/allocations',{headers:{Authorization:adminBearer}})
+  assert.equal(list.status,200)
+  const finiteStatus=(await list.json()).allocations.find(a=>a.id===finite.id)
+  assert.equal(finiteStatus.auto_state,'cancelled')
+  assert.equal(finiteStatus.auto_enable_revision,null)
+  assert.equal(finiteStatus.auto_revocable,false)
+  assert.equal(finiteStatus.successor_id,null)
+  assert.equal(finiteStatus.cancellable,false)
+  // Cross-owner visibility and write checks, using a separate real login.
+  const foreignLogin=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/auth/login',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'other-owner',password})})
+  assert.equal(foreignLogin.status,200)
+  const foreignBearer='Bearer '+(await foreignLogin.json()).access_token
+  const foreignList=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/allocations',{headers:{Authorization:foreignBearer}})
+  assert.equal(foreignList.status,200)
+  assert.equal((await foreignList.json()).allocations.length,0)
+  const foreignWrite=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/'+prefix+'/auto-failover',{method:'POST',
+    headers:{Authorization:foreignBearer,'Content-Type':'application/json'},
+    body:JSON.stringify({grant_id:grant.id,expected_entitlement_revision:revision,enabled:true})})
+  assert.equal(foreignWrite.status,409)
+  report.real_browser_auto_failover_opt_in_and_irreversible_cancel=true
   stage='logout'
   await page.getByRole('button',{name:'退出登录'}).click()
   await page.getByRole('heading',{name:'管理后台登录'}).waitFor()
