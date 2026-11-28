@@ -15,6 +15,9 @@ import urllib.request
 import urllib.error
 
 from systemd_center_e2e import ROOT, run, wait, publish
+from upgrade_relay_candidate import upgrade
+from release_candidate import build
+from stage_candidate import stage
 
 def port():
     with socket.socket() as sock:
@@ -27,8 +30,8 @@ def main():
     packages, sha, evidence = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
     users = ("ltv10ctr", "ltv10relay")
     states = [Path("/var/lib") / ("localtunnel-" + u) for u in users]
-    units = ["localtunnel-" + u + ".service" for u in users]
-    paths = [Path("/run/systemd/system") / u for u in units]
+    units = ["localtunnel-ltv10ctr.service", "localtunnel-relay-ci.service"]
+    paths = [Path("/usr/local/lib/systemd/system") / u for u in units]
     if any(os.path.lexists(p) for p in states + paths) or any(
             subprocess.run(["id", u], capture_output=True).returncode == 0 for u in users):
         raise RuntimeError("fixture collision")
@@ -76,6 +79,7 @@ def main():
                 p.write_bytes(content)
                 p.chmod(0o600)
                 shutil.chown(p,user=users[1],group=users[1])
+            paths[0].parent.mkdir(parents=True,exist_ok=True)
             for i, role in enumerate(("center","relay")):
                 template = (ROOT / "deploy/systemd" / f"localtunnel-{role}.service.example").read_text()
                 template = template.replace("User=localtunnel-"+role,"User="+users[i]).replace("Group=localtunnel-"+role,"Group="+users[i])
@@ -121,6 +125,32 @@ def main():
             assert pid(1)==first
             run("systemctl","restart",units[1])
             wait(lambda: pid(1) not in (0,first) and heartbeat())
+            # Synthetic second version uses the same real relay executable;
+            # a third fixture deliberately fails to execute. No claim of
+            # compatibility between two independently compiled releases.
+            good = "a"*40 if sha!="a"*40 else "c"*40
+            bad = "b"*40 if sha!="b"*40 else "d"*40
+            for version, binary in ((good,rb.read_bytes()),(bad,b"invalid executable")):
+                data,_=build("relay",version,{"bin/localtunnel-relay":(binary,0o755),"docs/v1.0.md":(b"CI fixture",0o644)})
+                archive=root/(version+".tar.gz")
+                archive.write_bytes(data)
+                stage(archive,store,"relay",version,hashlib.sha256(data).hexdigest()).chmod(0o755)
+            baseline=[heartbeat()["received_at"]]
+            def healthy(version):
+                try:
+                    def fresh():
+                        p=pid(1)
+                        h=heartbeat()
+                        return p>1 and h and h["received_at"]>baseline[0] and (
+                            Path("/proc")/str(p)/"exe").resolve()==store/("relay-"+version)/"bin/localtunnel-relay"
+                    wait(fresh,15)
+                    baseline[0]=heartbeat()["received_at"]
+                    return True
+                except (OSError,AssertionError):
+                    return False
+            assert upgrade(store,sha,good,units[1],healthy) is True
+            assert upgrade(store,good,bad,units[1],healthy) is False
+            assert (store/"relay-current").readlink()==Path("relay-"+good)
             operator("--relay-revoke",node,1)
             wait(lambda: pid(1)==0)
             time.sleep(6)
@@ -130,13 +160,14 @@ def main():
             evidence.parent.mkdir(parents=True,exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_relay=True,tls_heartbeat=True,distinct_uid=True,
                 center_database_isolation=True,immutable_binary=True,center_restart_recovery=True,
-                manual_relay_restart=True,revocation_no_restart=True,no_token_in_journal=True),indent=2))
+                manual_relay_restart=True,real_upgrade=True,failed_upgrade_rollback=True,revocation_no_restart=True,no_token_in_journal=True),indent=2))
         finally:
             for unit in reversed(units):
                 subprocess.run(["systemctl","stop",unit],check=False,timeout=30)
             if proxy is not None:
                 proxy.terminate()
                 proxy.wait(timeout=10)
+            subprocess.run(["systemctl","unmask",units[1]],check=False,timeout=30)
             for path in paths:
                 path.unlink(missing_ok=True)
             run("systemctl","daemon-reload")

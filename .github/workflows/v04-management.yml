@@ -14,6 +14,7 @@ on:
       - 'deploy/stage_candidate.py'
       - 'deploy/select_candidate.py'
       - 'deploy/switch_relay_candidate.py'
+      - 'deploy/upgrade_relay_candidate.py'
       - 'tests/test_switch_relay_candidate.py'
       - 'deploy/publish_candidate.py'
       - 'tests/systemd_center_e2e.py'
