@@ -517,6 +517,81 @@ with sqlite3.connect(sys.argv[1]) as db:
       body:JSON.stringify({grant_id:grant.id,expected_entitlement_revision:revision,enabled:true})})
     assert.equal(foreignWrite.status,409)
     report.real_browser_auto_failover_opt_in_and_irreversible_cancel=true
+    stage='browser manual successor reservation and start authorization'
+    // This prior fixture claimed permission but never launched any engine.
+    // Complete actual expiry fencing, node observation and trusted local
+    // retirement via their real interfaces, not synthetic database rows.
+    const secondNode=spawnSync(exe,['--add-node',root,'Successor relay'],{encoding:'utf8',timeout:20000})
+    assert.equal(secondNode.status,0)
+    const successorNode=secondNode.stdout.trim()
+    const secondCredential=spawnSync(exe,['--relay-issue',root,successorNode],{encoding:'utf8',timeout:20000})
+    assert.equal(secondCredential.status,0)
+    const beatSuccessor=async()=>assert.equal((await fetch('http://127.0.0.1:'+apiPort+'/api/v1/relay/heartbeat',{method:'POST',
+      headers:{Authorization:'Bearer '+secondCredential.stdout.trim(),'Content-Type':'application/json'},
+      body:JSON.stringify({protocol_version:1,generation:1,capacity:9})})).status,204)
+    await until(async()=>{
+      const r=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/'+finitePrefix+'/fence',{method:'POST',
+        headers:{Authorization:adminBearer,'Content-Type':'application/json'},body:JSON.stringify({expected_generation:2,grant_id:grant.id})})
+      assert.ok([201,409].includes(r.status))
+      return r.status===201
+    },'center expiry fence unavailable',25000)
+    // In this isolated permission-only fixture no worker was started.
+    // Verify both exact local ports are bindable before the test attestation.
+    const probePorts=spawnSync('python3',['-c','import socket,sys; sockets=[socket.socket() for _ in sys.argv[1:]]; [s.bind(("127.0.0.1",int(p))) for s,p in zip(sockets,sys.argv[1:])]',String(finite.bind_port),'39999'],{timeout:5000})
+    assert.equal(probePorts.status,0)
+    const cleanup=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/relay/budget-cleanup-report',{method:'POST',
+      headers:{Authorization:'Bearer '+nodeCredential.stdout.trim(),'Content-Type':'application/json'},
+      body:JSON.stringify({protocol_version:1,allocation_id:finite.id,grant_id:grant.id,node_id:localNode,node_generation:finite.node_generation,
+        fenced_generation:3,relay_port:39999,bind_port:finite.bind_port,nonce:randomBytes(16).toString('hex')})})
+    assert.equal(cleanup.status,200)
+    assert.equal((await cleanup.json()).resources_released,false)
+    for(const [action,confirmation] of [['--recover-relay-budget','offline_engine_and_guard_verified_stopped'],['--retire-relay-budget','offline_ports_and_engine_verified_stopped']]){
+      assert.equal(spawnSync(exe,[action,root,finite.id,grant.id,confirmation],{timeout:20000}).status,0)
+    }
+    await beatSuccessor()
+    await page.getByRole('button',{name:'刷新数据'}).click()
+    await finiteRow.getByText('已退役',{exact:true}).waitFor()
+    const reserveResponse=page.waitForResponse(r=>r.url().endsWith('/'+finite.id+'/failover')&&r.request().method()==='POST')
+    await finiteRow.getByRole('button',{name:'申请替代预留',exact:true}).click()
+    await page.locator('.ant-popover:visible').getByRole('button',{name:'确认替代预留',exact:true}).click()
+    const reservedHttp=await reserveResponse
+    assert.equal(reservedHttp.status(),201)
+    const reserved=await reservedHttp.json()
+    assert.equal(reserved.executable,false)
+    assert.equal(reserved.monthly_refunded,false)
+    assert.equal(reserved.link.node_id,successorNode)
+    const successorId=reserved.link.successor_id
+    const successorRow=page.getByTestId('allocation-overview').getByRole('row').filter({has:page.getByText(successorId,{exact:true})})
+    await successorRow.getByText('未签发许可',{exact:true}).waitFor()
+    await finiteRow.getByRole('button',{name:'申请替代预留',exact:true}).waitFor({state:'hidden'})
+    const startButton=successorRow.getByRole('button',{name:'签发替代启动许可',exact:true})
+    assert.equal(await startButton.isEnabled(),false)
+    await successorRow.getByRole('spinbutton',{name:'替代中转端口'}).fill('39998')
+    await beatSuccessor()
+    const startReply=page.waitForResponse(r=>r.url().endsWith('/'+successorId+'/failover-start')&&r.request().method()==='POST')
+    await startButton.click()
+    await page.locator('.ant-popover:visible').getByRole('button',{name:'确认签发许可',exact:true}).click()
+    const startHttp=await startReply
+    assert.equal(startHttp.status(),201)
+    const started=await startHttp.json()
+    assert.equal(started.scope,'failover_guarded_start_intent')
+    assert.equal(started.executable,false)
+    assert.equal(started.intent.claimed_at,null)
+    assert.equal(started.intent.relay_port,39998)
+    assert.equal(started.grant.allocation_id,successorId)
+    await successorRow.getByText('等待领取',{exact:true}).waitFor()
+    await startButton.waitFor({state:'hidden'})
+    await page.getByText('替代启动许可已签发，等待节点领取（未证明转发在线）',{exact:true}).waitFor()
+    const latest=await fetch('http://127.0.0.1:'+apiPort+'/api/v1/allocations',{headers:{Authorization:adminBearer}})
+    const latestRows=(await latest.json()).allocations
+    const source=latestRows.find(a=>a.id===finite.id),successor=latestRows.find(a=>a.id===successorId)
+    assert.equal(source.successor_id,successorId)
+    assert.equal(source.failover_reserve_revision,null)
+    assert.equal(successor.source_id,finite.id)
+    assert.equal(successor.source_grant_id,grant.id)
+    assert.equal(successor.failover_start_revision,null)
+    assert.equal(successor.claimed_at,null)
+    report.real_browser_successor_reserve_and_explicit_start_intent=true
   }
   stage='logout'
   await page.getByRole('button',{name:'退出登录'}).click()

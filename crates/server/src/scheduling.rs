@@ -148,6 +148,7 @@ struct Overview{
     source_id:Option<String>,successor_id:Option<String>,lineage_epoch:i64,
     budget_entitlement_revision:Option<i64>,monthly_bytes:Option<i64>,connection_slots:Option<i64>,rate_bytes_per_second:Option<i64>,month_utc:Option<String>,
     cancellable:bool,auto_enable_revision:Option<i64>,auto_revocable:bool,
+    failover_reserve_revision:Option<i64>,failover_start_revision:Option<i64>,source_grant_id:Option<String>,
 }
 /// Owner-only snapshot, including historical records. A claimed lease is
 /// authorization evidence, not process liveness or a successful data probe.
@@ -182,7 +183,14 @@ async fn overview(State(pool):State<SqlitePool>,headers:HeaderMap,Query(c):Query
       CASE WHEN a.state='reserved' AND a.generation IN (2,3) AND i.execution_opt_in=1 AND i.claimed_at IS NOT NULL
         AND opt.source_id IS NULL AND child.source_id IS NULL AND e.state='active'
         AND (e.expires_at IS NULL OR e.expires_at>unixepoch()) THEN e.revision END AS auto_enable_revision,
-      CASE WHEN opt.source_id IS NOT NULL AND opt.cancelled_at IS NULL AND child.source_id IS NULL THEN 1 ELSE 0 END AS auto_revocable
+      CASE WHEN opt.source_id IS NOT NULL AND opt.cancelled_at IS NULL AND child.source_id IS NULL THEN 1 ELSE 0 END AS auto_revocable,
+      CASE WHEN retirement.allocation_id IS NOT NULL AND a.generation=4 AND a.state='cancelled' AND child.source_id IS NULL
+        AND e.state='active' AND (e.expires_at IS NULL OR e.expires_at>unixepoch()) THEN e.revision END AS failover_reserve_revision,
+      CASE WHEN parent.source_id IS NOT NULL AND a.generation=1 AND a.state='reserved' AND bg.id IS NULL AND b.allocation_id IS NOT NULL
+        AND e.revision=b.entitlement_revision AND e.revision=parent.entitlement_revision AND e.state='active'
+        AND (e.expires_at IS NULL OR e.expires_at>=unixepoch()+15) AND b.month_utc=strftime('%Y-%m',unixepoch()+15,'unixepoch')
+        THEN e.revision END AS failover_start_revision,
+      parent.source_grant_id
       FROM relay_allocations a JOIN nodes n ON n.id=a.node_id
       LEFT JOIN tenants t ON t.owner_id=a.owner_id
       LEFT JOIN tenant_entitlements e ON e.tenant_id=t.id
