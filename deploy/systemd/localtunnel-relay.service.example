@@ -1,0 +1,23 @@
+# Development example only; replace host, ID, generation and capacity before use.
+[Unit]
+Description=LocalTunnel relay development candidate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=localtunnel-relay
+Group=localtunnel-relay
+StateDirectory=localtunnel-relay
+StateDirectoryMode=0700
+ExecStart=/opt/localtunnel/relay-current/bin/localtunnel-relay --tls /var/lib/localtunnel-relay center.example.invalid 443 REPLACE_NODE_ID 1 0
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+KillMode=control-group
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
