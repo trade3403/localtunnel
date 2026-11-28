@@ -21,6 +21,11 @@ def upgrade(root, old, new, unit, healthy):
         systemctl("stop",unit)
         systemctl("mask",unit)
         systemctl("daemon-reload")
+        # Failed ExecStart may leave the unit in failed state even after stop.
+        # Clear only that state while masked, then switch() independently
+        # requires inactive, zero PIDs and an empty visible cgroup.
+        if systemctl("show","-p","ActiveState","--value",unit)=="failed":
+            systemctl("reset-failed",unit)
     def start():
         systemctl("unmask",unit)
         systemctl("daemon-reload")
