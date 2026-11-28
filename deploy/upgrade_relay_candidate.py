@@ -9,6 +9,7 @@ import re
 from switch_relay_candidate import switch, systemctl
 from select_candidate import verify
 from stage_candidate import private_dir
+from relay_maintenance_journal import begin, advance, sync_dir
 
 def upgrade(root, old, new, unit, healthy):
     if os.geteuid()!=0 or not re.fullmatch(r"localtunnel-relay(?:-[a-z0-9]+)?\.service",unit):
@@ -43,23 +44,33 @@ def upgrade(root, old, new, unit, healthy):
             raise ValueError("unexpected current version")
         if systemctl("show","-p","ActiveState","--value",unit)!="active":
             raise ValueError("expected running service")
+        record=begin(root,old,new,unit)
+        advance(root,record,"stopping")
         stop_mask()
+        advance(root,record,"switching")
         switch(root,old,new,unit)
+        sync_dir(root)
         try:
+            advance(root,record,"starting")
             start()
             if not healthy(new):
                 raise RuntimeError("new version unhealthy")
+            advance(root,record,"committed")
             return True
         except Exception:
+            advance(root,record,"rolling_back")
             stop_mask()
             switch(root,new,old,unit)
+            sync_dir(root)
             try:
+                advance(root,record,"restoring")
                 start()
                 if not healthy(old):
                     raise RuntimeError("rollback unhealthy")
             except Exception:
                 stop_mask()
                 raise
+            advance(root,record,"rolled_back")
             return False
     finally:
         lock.rmdir()

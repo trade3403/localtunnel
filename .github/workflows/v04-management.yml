@@ -15,6 +15,8 @@ on:
       - 'deploy/select_candidate.py'
       - 'deploy/switch_relay_candidate.py'
       - 'deploy/upgrade_relay_candidate.py'
+      - 'deploy/relay_maintenance_journal.py'
+      - 'tests/test_relay_maintenance_journal.py'
       - 'tests/test_switch_relay_candidate.py'
       - 'deploy/publish_candidate.py'
       - 'tests/systemd_center_e2e.py'
@@ -127,6 +129,7 @@ jobs:
           python3 tests/test_stage_candidate.py
           python3 tests/test_select_candidate.py
           sudo python3 tests/test_switch_relay_candidate.py
+          python3 tests/test_relay_maintenance_journal.py
           python3 tests/test_stage_candidate.py release-candidate "$GITHUB_SHA"
       - name: Real systemd center lifecycle from verified candidate
         run: sudo python3 tests/systemd_center_e2e.py release-candidate "$GITHUB_SHA" management-evidence/systemd-center.json
