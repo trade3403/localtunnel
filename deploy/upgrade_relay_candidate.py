@@ -24,7 +24,12 @@ def upgrade(root, old, new, unit, healthy):
     def start():
         systemctl("unmask",unit)
         systemctl("daemon-reload")
-        systemctl("reset-failed",unit)
+        # An inactive, unreferenced unit can be garbage-collected after unmask.
+        # Only reset a genuinely failed unit; require its definition to load.
+        if systemctl("show","-p","LoadState","--value",unit)!="loaded":
+            raise ValueError("relay unit definition not loaded")
+        if systemctl("show","-p","ActiveState","--value",unit)=="failed":
+            systemctl("reset-failed",unit)
         systemctl("start",unit)
     try:
         for sha in (old,new):
