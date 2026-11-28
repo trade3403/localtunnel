@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from delivery_index import combine, names
@@ -59,7 +60,6 @@ def download(workflow, artifact, target, directory):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
-    import urllib.error
     opener = urllib.request.build_opener(NoRedirect)
     req = urllib.request.Request(API + f"actions/artifacts/{a['id']}/zip",
                                 headers={"Authorization": "Bearer " + TOKEN})
