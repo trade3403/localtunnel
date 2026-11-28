@@ -11,6 +11,8 @@ on:
       - 'docs/v1.0.md'
       - 'tests/release_candidate.py'
       - 'tests/delivery_index.py'
+      - 'deploy/stage_candidate.py'
+      - 'tests/test_stage_candidate.py'
       - 'deploy/relay-control-nginx.conf.example'
       - '.github/workflows/v04-management.yml'
   workflow_dispatch:
@@ -113,6 +115,8 @@ jobs:
           python3 tests/delivery_index.py test
           python3 tests/release_candidate.py "$GITHUB_SHA" release-candidate
           python3 tests/delivery_index.py fragment release-candidate linux-x86_64 "$GITHUB_SHA"
+          python3 tests/test_stage_candidate.py
+          python3 tests/test_stage_candidate.py release-candidate "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: v10-linux-x86_64-unsigned-candidate
