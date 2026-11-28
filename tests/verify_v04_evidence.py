@@ -419,6 +419,7 @@ REQUIRED["management-v09"] = {
          "real_three_node_simultaneous_guarded_tcp_and_shared_tenant_budget",
          "real_three_node_center_loss_budget_exhaustion_and_independent_expiry",
          "real_three_node_center_restart_denies_replay_and_retains_budget",
+         "real_three_node_two_hop_failover_lineage_and_retained_monthly_budget",
     ],
     "relay-process.json": [
         "real_three_independent_relay_control_processes",

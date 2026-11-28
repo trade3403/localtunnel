@@ -1798,6 +1798,139 @@ try:
                     assert db.execute("SELECT count(*) FROM relay_failover_links WHERE source_id IN (?,?,?)",ids).fetchone()==(0,)
                     assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
                 report["real_three_node_center_restart_denies_replay_and_retains_budget"]=True
+                # B: follow the very same exhausted allocation through two
+                # trusted retirements, A -> B -> C. Other slices remain
+                # charged and the original business port is retained in the
+                # lineage; no old grant can be reused.
+                for item in triple:
+                    item["conn"].close()
+                    stop(item["client"])
+                with sqlite3.connect(center/"control.sqlite3") as db:
+                    triple_tenant=db.execute("SELECT tenant_id FROM relay_budget_previews WHERE allocation_id=?",(ids[0],)).fetchone()[0]
+                expanded_triple=cmd("--commercial-create-plan",data={"code":"triple-acceptance","version":2,"name":"Three relay recovery",
+                    "max_active_devices":4,"max_retained_devices":8,"max_mappings":8,"max_bandwidth_bps":1572864,
+                    "max_monthly_bytes":45056,"max_concurrent_connections":3})
+                cmd("--commercial-assign",data={"tenant_id":triple_tenant,"plan_id":expanded_triple,
+                    "expected_revision":1,"state":"active","expires_at":None})
+                def triple_policy(index,mode):
+                    with sqlite3.connect(center/"control.sqlite3") as db:
+                        revision=db.execute("SELECT policy_revision FROM nodes WHERE id=?",(nodes[index],)).fetchone()[0]
+                    cmd("--set-node-policy",nodes[index],revision,32,"acceptance",mode)
+                def triple_claim_request(item,index):
+                    g=item["grant"];a=item["a"]
+                    data=dict(protocol_version=1,grant_id=g["id"],allocation_id=a["id"],mapping_id=a["mapping_id"],
+                        mapping_revision=1,node_id=nodes[item["i"]],node_generation=1,generation=2,relay_port=item["rp"],nonce=secrets.token_hex(16))
+                    req=urllib.request.Request(f"https://localhost:{tp}/api/v1/relay/budget-start-claim",method="POST",
+                        headers={"Authorization":"Bearer "+tokens[index],"Content-Type":"application/json"},data=json.dumps(data).encode())
+                    try:
+                        with opener.open(req,timeout=4) as response:return response.status
+                    except urllib.error.HTTPError as ex:return ex.code
+                chain=[triple[0]]
+                for destination in (1,2):
+                    old=chain[-1];i=old["i"];a=old["a"];g=old["grant"];source=a["id"]
+                    # Only the designated destination may accept new work.
+                    # Source identity stays valid for later cleanup.
+                    for index in range(3):
+                        triple_policy(index,"active" if index in (i,destination) else "draining")
+                    control(tokens[destination],dict(protocol_version=1,node_id=nodes[destination],generation=1,capacity=32,nonce=secrets.token_hex(16)),200)
+                    opt=admin("allocations/"+source+"/auto-failover",
+                        dict(grant_id=g["id"],expected_entitlement_revision=2,enabled=True),triple_owner,200)
+                    assert opt["executable"] is False and opt["opt_in"]["cancelled_at"] is None
+                    stop(live[i])
+                    scan_process=subprocess.Popen([str(exe),"--watch-relay-failures",str(center)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    children.append(scan_process)
+                    def source_fenced():
+                        assert scan_process.poll() is None
+                        with sqlite3.connect(center/"control.sqlite3") as db:
+                            return db.execute("SELECT generation FROM relay_allocations WHERE id=?",(source,)).fetchone()==(3,)
+                    wait(source_fenced,25)
+                    with sqlite3.connect(center/"control.sqlite3") as db:
+                        assert db.execute("SELECT reason FROM relay_failure_observations WHERE allocation_id=?",(source,)).fetchone()==("heartbeat_stale",)
+                        assert db.execute("SELECT fenced_at>=expires_at+2 FROM relay_allocation_fences WHERE allocation_id=?",(source,)).fetchone()==(1,)
+                        assert db.execute("SELECT count(*) FROM relay_failover_links WHERE source_id=?",(source,)).fetchone()==(0,)
+                        assert db.execute("SELECT count(*) FROM relay_budget_active WHERE allocation_id=?",(source,)).fetchone()==(1,)
+                    live[i]=start(dirs[i],i,capacity=32)
+                    cleanup_args=[str(relay),"--report-budget-cleanup",str(old["d"]),"localhost",str(tp),nodes[i],"1","32",
+                        source,a["mapping_id"],"1","3",g["id"],str(old["rp"]),str(old["bp"])]
+                    cleanup=subprocess.run(cleanup_args,text=True,capture_output=True,timeout=12)
+                    assert cleanup.returncode==0 and cleanup.stdout.strip()=="relay cleanup observation recorded; resources retained"
+                    cmd("--recover-relay-budget",source,g["id"],"offline_engine_and_guard_verified_stopped")
+                    with sqlite3.connect(center/"control.sqlite3") as db:
+                        assert db.execute("SELECT count(*) FROM relay_failover_links WHERE source_id=?",(source,)).fetchone()==(0,)
+                    cmd("--retire-relay-budget",source,g["id"],"offline_ports_and_engine_verified_stopped")
+                    def successor_reserved():
+                        assert scan_process.poll() is None
+                        with sqlite3.connect(center/"control.sqlite3") as db:
+                            return db.execute("SELECT count(*) FROM relay_failover_links WHERE source_id=?",(source,)).fetchone()==(1,)
+                    wait(successor_reserved,15)
+                    stop(scan_process)
+                    with sqlite3.connect(center/"control.sqlite3") as db:
+                        sid,epoch=db.execute("SELECT successor_id,lineage_epoch FROM relay_failover_links WHERE source_id=?",(source,)).fetchone()
+                        mapping,node,bp=db.execute("SELECT mapping_id,node_id,bind_port FROM relay_allocations WHERE id=?",(sid,)).fetchone()
+                        assert epoch==destination+1 and node==nodes[destination] and bp==old["bp"]
+                        assert db.execute("SELECT generation,state FROM relay_allocations WHERE id=?",(source,)).fetchone()==(4,"cancelled")
+                        assert db.execute("SELECT count(*) FROM relay_budget_grants WHERE allocation_id=?",(sid,)).fetchone()==(0,)
+                        assert db.execute("SELECT sum(monthly_bytes) FROM relay_budget_previews WHERE tenant_id=?",(triple_tenant,)).fetchone()==(36864+destination*4096,)
+                        assert db.execute("SELECT sum(rate_bytes_per_second),sum(connection_slots) FROM relay_budget_active WHERE tenant_id=?",(triple_tenant,)).fetchone()==(196608,3)
+                    rp=offline_port(30000,59999)
+                    keys=subprocess.check_output([str(engine),"--genkey"],text=True,timeout=15)
+                    private=re.search(r"Private Key:\s*([A-Za-z0-9+/=]+)",keys).group(1)
+                    public=re.search(r"Public Key:\s*([A-Za-z0-9+/=]+)",keys).group(1)
+                    secret=secrets.token_hex(32);tokens.extend([private,secret])
+                    d=directory("triple-successor-"+str(destination),tokens[destination])
+                    for name,value in (("noise.private",private),("budget-tcp.token",secret)):
+                        path=d/name;path.write_text(value+"\n");path.chmod(0o600)
+                    cfg=root/("triple-successor-"+str(destination)+".toml")
+                    subprocess.run([str(core_test.CLI),"client-config",str(cfg),f"127.0.0.1:{rp}","m_"+mapping,
+                        f"127.0.0.1:{target.server_address[1]}"],env=dict(os.environ,LOCALTUNNEL_TOKEN=secret,LOCALTUNNEL_SERVER_PUBLIC_KEY=public),
+                        check=True,timeout=15,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    control(tokens[destination],dict(protocol_version=1,node_id=node,generation=1,capacity=32,nonce=secrets.token_hex(16)),200)
+                    activation=admin("allocations/"+sid+"/failover-start",dict(source_id=source,source_grant_id=g["id"],lineage_epoch=epoch,
+                        expected_generation=1,expected_mapping_revision=1,expected_entitlement_revision=2,relay_port=rp),triple_owner,201)
+                    newgrant=activation["grant"]
+                    assert activation["executable"] is False and activation["intent"]["claimed_at"] is None
+                    new=dict(i=destination,a=dict(id=sid,mapping_id=mapping),grant=newgrant,rp=rp,bp=bp,monthly=4096,d=d,cfg=cfg)
+                    assert triple_claim_request(new,i)==401
+                    args=[str(relay),"--budget-tcp-preview",str(d),"localhost",str(tp),node,"1","32",sid,mapping,"1","2",
+                        newgrant["id"],str(bp),"65536","4096","1",str(rp),str(engine)]
+                    new["args"]=args
+                    proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);children.append(proc)
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(proc.stdout,selectors.EVENT_READ);assert sel.select(5)
+                    assert proc.stdout.readline().strip()=="relay finite TCP engine started"
+                    client=subprocess.Popen([str(engine),str(cfg)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(os.environ,RUST_LOG="warn"))
+                    children.append(client)
+                    try:
+                        def successor_echo():
+                            try:
+                                with socket.create_connection(("127.0.0.1",bp),timeout=.5) as conn:
+                                    echo(conn,b"three-node-lineage-"+bytes([destination]));return True
+                            except (OSError,AssertionError):return False
+                        wait(successor_echo,6)
+                        assert proc.poll() is None
+                        assert triple_claim_request(old,i)==401
+                        assert triple_claim_request(new,destination)==401
+                        with sqlite3.connect(center/"control.sqlite3") as db:
+                            assert db.execute("SELECT count(*) FROM relay_budget_intents WHERE grant_id=? AND claimed_at IS NOT NULL AND execution_opt_in=1",(newgrant["id"],)).fetchone()==(1,)
+                        out,err=proc.communicate(timeout=20)
+                        assert proc.returncode==0 and out.strip().startswith("relay finite TCP stopped reason=expired bytes=")
+                    finally:
+                        stop(client);stop(proc)
+                    for port_number in (rp,bp):
+                        with socket.socket() as probe:
+                            probe.settimeout(.5);assert probe.connect_ex(("127.0.0.1",port_number))!=0
+                    chain.append(new)
+                with sqlite3.connect(center/"control.sqlite3") as db:
+                    a,b,c=[item["a"]["id"] for item in chain]
+                    assert db.execute("SELECT source_id,successor_id,lineage_epoch FROM relay_failover_links WHERE source_id IN (?,?) ORDER BY lineage_epoch",(a,b)).fetchall()==[(a,b,2),(b,c,3)]
+                    assert db.execute("SELECT count(*) FROM relay_budget_retirements WHERE allocation_id IN (?,?)",(a,b)).fetchone()==(2,)
+                    assert db.execute("SELECT sum(monthly_bytes) FROM relay_budget_previews WHERE tenant_id=?",(triple_tenant,)).fetchone()==(45056,)
+                    assert db.execute("SELECT sum(rate_bytes_per_second),sum(connection_slots) FROM relay_budget_active WHERE tenant_id=?",(triple_tenant,)).fetchone()==(196608,3)
+                    assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+                report["real_three_node_two_hop_failover_lineage_and_retained_monthly_budget"]=True
+                for index in range(3):
+                    triple_policy(index,"active")
+                wait(three_fresh)
             finally:
                 for item in triple:
                     if item.get("conn") is not None:item["conn"].close()
@@ -1816,4 +1949,4 @@ finally:
         assert not any(t in ((out or "")+(err or "")) for t in tokens),"credential leaked"
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==39 and all(report.values())
+assert len(report)==40 and all(report.values())
