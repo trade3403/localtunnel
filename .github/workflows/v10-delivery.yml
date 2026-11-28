@@ -1,0 +1,27 @@
+name: V1.0 Candidate Delivery CI
+on:
+  pull_request:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  aggregate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/v1.0-release-readiness'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify producer artifacts and combine candidate index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: python3 tests/aggregate_delivery.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v10-unsigned-delivery-index
+          path: delivery-index.json
+          if-no-files-found: error
+          retention-days: 7
