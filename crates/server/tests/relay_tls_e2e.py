@@ -1659,6 +1659,151 @@ try:
                             if item.get(key) is not None:stop(item[key])
             finally:
                 target.shutdown();target.server_close();worker.join(timeout=3)
+        # V0.9 final acceptance A: three simultaneous guarded data planes
+        # under one finite tenant, center outage and independent exhaustion.
+        # The node processes use separate private directories and keys.
+        # This is a single-host loopback integration, not public deployment.
+        for i in range(3):
+            stop(live[i])
+            with sqlite3.connect(center/"control.sqlite3") as db:
+                revision=db.execute("SELECT policy_revision FROM nodes WHERE id=?",(nodes[i],)).fetchone()[0]
+            cmd("--set-node-policy",nodes[i],revision,32,"acceptance","active")
+            live[i]=start(dirs[i],i,capacity=32)
+        def three_fresh():
+            for i in range(3):
+                assert live[i].poll() is None
+                code,heartbeat=request("/api/v1/relay/heartbeat",tokens[i])
+                if code!=200 or not heartbeat["fresh"] or heartbeat["capacity"]!=32:return False
+            return True
+        wait(three_fresh)
+        triple_plan=cmd("--commercial-create-plan",data={"code":"triple-acceptance","version":1,"name":"Three relay acceptance",
+            "max_active_devices":4,"max_retained_devices":8,"max_mappings":8,"max_bandwidth_bps":1572864,
+            "max_monthly_bytes":36864,"max_concurrent_connections":3})
+        cmd("--commercial-create-account",data={"username":"triple-owner","password":password,"plan_id":triple_plan,"expires_at":None})
+        triple_owner=admin("auth/login",{"username":"triple-owner","password":password})["access_token"];tokens.append(triple_owner)
+        pairing=admin("devices/pairing-code",None,triple_owner)["pairing_code"]
+        triple_device=admin("devices/enroll",{"pairing_code":pairing,"name":"three node fixture"},status=201)["id"]
+        triple=[]
+        with ReusableStreamServer(("127.0.0.1",0),Stream) as target:
+            target.daemon_threads=True
+            worker=threading.Thread(target=target.serve_forever,daemon=True);worker.start()
+            try:
+                for i,monthly in enumerate((4096,16384,16384)):
+                    rp,bp=offline_port(30000,59999),offline_port(20001,29999)
+                    a=admin("allocations",{"request_key":secrets.token_hex(16),"device_id":triple_device,"node_id":nodes[i],
+                        "protocol":"tcp","local_port":target.server_address[1],"bind_port":bp},triple_owner,201)
+                    admin("allocations/"+a["id"]+"/budget-preview",dict(spec,rate_bytes_per_second=65536,
+                        monthly_bytes=monthly,connection_slots=1),triple_owner,201)
+                    keys=subprocess.check_output([str(engine),"--genkey"],text=True,timeout=15)
+                    private=re.search(r"Private Key:\s*([A-Za-z0-9+/=]+)",keys).group(1)
+                    public=re.search(r"Public Key:\s*([A-Za-z0-9+/=]+)",keys).group(1)
+                    secret=secrets.token_hex(32);tokens.extend([private,secret])
+                    d=directory("triple-acceptance-"+str(i),tokens[i])
+                    for name,value in (("noise.private",private),("budget-tcp.token",secret)):
+                        path=d/name;path.write_text(value+"\n");path.chmod(0o600)
+                    cfg=root/("triple-acceptance-"+str(i)+".toml")
+                    subprocess.run([str(core_test.CLI),"client-config",str(cfg),f"127.0.0.1:{rp}","m_"+a["mapping_id"],
+                        f"127.0.0.1:{target.server_address[1]}"],env=dict(os.environ,LOCALTUNNEL_TOKEN=secret,LOCALTUNNEL_SERVER_PUBLIC_KEY=public),
+                        check=True,timeout=15,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    triple.append(dict(i=i,a=a,rp=rp,bp=bp,monthly=monthly,d=d,cfg=cfg))
+                # Prepare every key/config first; issue the short leases
+                # only after all three nodes are ready to execute.
+                for item in triple:
+                    i=item["i"];a=item["a"]
+                    control(tokens[i],dict(protocol_version=1,node_id=nodes[i],generation=1,capacity=32,nonce=secrets.token_hex(16)),200)
+                    g=admin("allocations/"+a["id"]+"/budget-grant",spec,triple_owner,201)["grant"]
+                    admin("allocations/"+a["id"]+"/budget-start-intent",dict(grant_id=g["id"],expected_generation=2,relay_port=item["rp"]),triple_owner,201)
+                    item["grant"]=g
+                    args=[str(relay),"--budget-tcp-preview",str(item["d"]),"localhost",str(tp),nodes[i],"1","32",
+                        a["id"],a["mapping_id"],"1","2",g["id"],str(item["bp"]),"65536",str(item["monthly"]),"1",str(item["rp"]),str(engine)]
+                    item["args"]=args
+                    item["proc"]=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);children.append(item["proc"])
+                for item in triple:
+                    with selectors.DefaultSelector() as sel:
+                        sel.register(item["proc"].stdout,selectors.EVENT_READ);assert sel.select(5)
+                    assert item["proc"].stdout.readline().strip()=="relay finite TCP engine started"
+                    item["client"]=subprocess.Popen([str(engine),str(item["cfg"])],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(os.environ,RUST_LOG="warn"))
+                    children.append(item["client"])
+                def triple_connect(item):
+                    if item.get("conn") is not None:return True
+                    try:
+                        conn=socket.create_connection(("127.0.0.1",item["bp"]),timeout=.5)
+                        try:echo(conn,b"triple-online-"+bytes([item["i"]]))
+                        except (OSError,AssertionError):conn.close();return False
+                        item["conn"]=conn;return True
+                    except OSError:return False
+                wait(lambda:all(triple_connect(item) for item in triple),6)
+                assert all(item["proc"].poll() is None for item in triple)
+                ids=tuple(item["a"]["id"] for item in triple)
+                grants=tuple(item["grant"]["id"] for item in triple)
+                with sqlite3.connect(center/"control.sqlite3") as db:
+                    assert db.execute("SELECT count(DISTINCT node_id),sum(rate_bytes_per_second),sum(monthly_bytes),sum(connection_slots) FROM relay_budget_previews WHERE allocation_id IN (?,?,?)",ids).fetchone()==(3,196608,36864,3)
+                    assert db.execute("SELECT count(*) FROM relay_budget_intents WHERE grant_id IN (?,?,?) AND claimed_at IS NOT NULL AND execution_opt_in=1",grants).fetchone()==(3,)
+                report["real_three_node_simultaneous_guarded_tcp_and_shared_tenant_budget"]=True
+                stop(center_process)
+                assert center_process.poll() is not None
+                with socket.socket() as probe:
+                    probe.settimeout(.5);assert probe.connect_ex(("127.0.0.1",cp))!=0
+                assert request("/api/v1/relay/identity",tokens[0])[0] in (502,503,504)
+                for item in triple:echo(item["conn"],b"triple-center-offline")
+                first=triple[0]
+                first["conn"].settimeout(3);first["conn"].sendall(b"x"*8192)
+                try:
+                    while first["conn"].recv(4096):pass
+                except (ConnectionResetError,BrokenPipeError):pass
+                out,err=first["proc"].communicate(timeout=5)
+                assert first["proc"].returncode==0 and out.strip()=="relay finite TCP stopped reason=exhausted bytes=4096"
+                for item in triple[1:]:
+                    assert item["proc"].poll() is None
+                    echo(item["conn"],b"survives-peer-budget-exhaustion")
+                for item in triple[1:]:
+                    out,err=item["proc"].communicate(timeout=20)
+                    match=re.fullmatch(r"relay finite TCP stopped reason=expired bytes=(\d+)",out.strip())
+                    assert item["proc"].returncode==0 and match and 0<int(match.group(1))<item["monthly"]
+                for item in triple:
+                    item["conn"].settimeout(2)
+                    try:assert item["conn"].recv(1)==b""
+                    except ConnectionResetError:pass
+                    for n in (item["rp"],item["bp"]):
+                        with socket.socket() as probe:
+                            probe.settimeout(.5);assert probe.connect_ex(("127.0.0.1",n))!=0
+                    assert (item["d"]/("budget-consumed-"+item["grant"]["id"])).is_file()
+                report["real_three_node_center_loss_budget_exhaustion_and_independent_expiry"]=True
+                center_process=subprocess.Popen([str(exe),str(center),str(cp)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,
+                    env=dict(os.environ,LOCALTUNNEL_DNS_RESOLVER=resolver))
+                children.append(center_process)
+                with selectors.DefaultSelector() as sel:
+                    sel.register(center_process.stdout,selectors.EVENT_READ);assert sel.select(20)
+                assert center_process.stdout.readline().strip()==f"LISTENING 127.0.0.1:{cp}"
+                wait(lambda:request("/api/v1/relay/identity",tokens[0])[0]==200)
+                def all_triple_expired():
+                    with sqlite3.connect(center/"control.sqlite3") as db:
+                        return db.execute("SELECT count(*) FROM relay_budget_grants WHERE id IN (?,?,?) AND expires_at<=unixepoch()",grants).fetchone()==(3,)
+                wait(all_triple_expired,6)
+                for item in triple:
+                    i=item["i"];a=item["a"];g=item["grant"]
+                    control(tokens[i],dict(protocol_version=1,node_id=nodes[i],generation=1,capacity=32,nonce=secrets.token_hex(16)),200)
+                    payload=dict(protocol_version=1,grant_id=g["id"],allocation_id=a["id"],mapping_id=a["mapping_id"],mapping_revision=1,
+                        node_id=nodes[i],node_generation=1,generation=2,relay_port=item["rp"],nonce=secrets.token_hex(16))
+                    req=urllib.request.Request(f"https://localhost:{tp}/api/v1/relay/budget-start-claim",method="POST",
+                        headers={"Authorization":"Bearer "+tokens[i],"Content-Type":"application/json"},data=json.dumps(payload).encode())
+                    try:
+                        with opener.open(req,timeout=4):raise AssertionError("expired triple lease accepted")
+                    except urllib.error.HTTPError as ex:assert ex.code==401
+                    replay=subprocess.Popen(item["args"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);children.append(replay);fails(replay)
+                with sqlite3.connect(center/"control.sqlite3") as db:
+                    assert db.execute("SELECT count(*) FROM relay_allocations WHERE id IN (?,?,?) AND generation=2 AND state='reserved'",ids).fetchone()==(3,)
+                    assert db.execute("SELECT sum(monthly_bytes),sum(connection_slots) FROM relay_budget_active WHERE allocation_id IN (?,?,?)",ids).fetchone()==(36864,3)
+                    assert db.execute("SELECT count(*) FROM relay_budget_reclaims WHERE allocation_id IN (?,?,?)",ids).fetchone()==(0,)
+                    assert db.execute("SELECT count(*) FROM relay_failover_links WHERE source_id IN (?,?,?)",ids).fetchone()==(0,)
+                    assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+                report["real_three_node_center_restart_denies_replay_and_retains_budget"]=True
+            finally:
+                for item in triple:
+                    if item.get("conn") is not None:item["conn"].close()
+                    for name in ("client","proc"):
+                        if item.get(name) is not None:stop(item[name])
+                target.shutdown();target.server_close();worker.join(timeout=3)
         dns.shutdown();dns_thread.join(timeout=3)
         cmd("--relay-revoke",nodes[1],1)
         fails(live[1])
@@ -1671,4 +1816,4 @@ finally:
         assert not any(t in ((out or "")+(err or "")) for t in tokens),"credential leaked"
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==36 and all(report.values())
+assert len(report)==39 and all(report.values())

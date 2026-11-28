@@ -416,6 +416,9 @@ REQUIRED["management-v09"] = {
          "real_opted_in_automatic_failover_after_verified_retirement",
          "real_automatic_successor_discovery_and_replacement_noise_traffic",
          "real_failover_overview_retired_and_expired_lineage",
+         "real_three_node_simultaneous_guarded_tcp_and_shared_tenant_budget",
+         "real_three_node_center_loss_budget_exhaustion_and_independent_expiry",
+         "real_three_node_center_restart_denies_replay_and_retains_budget",
     ],
     "relay-process.json": [
         "real_three_independent_relay_control_processes",
