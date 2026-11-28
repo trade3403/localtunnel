@@ -15,6 +15,7 @@ on:
       - 'deploy/select_candidate.py'
       - 'deploy/publish_candidate.py'
       - 'tests/systemd_center_e2e.py'
+      - 'tests/systemd_relay_e2e.py'
       - 'deploy/systemd/**'
       - 'tests/test_select_candidate.py'
       - 'tests/test_stage_candidate.py'
@@ -125,6 +126,8 @@ jobs:
           python3 tests/test_stage_candidate.py release-candidate "$GITHUB_SHA"
       - name: Real systemd center lifecycle from verified candidate
         run: sudo python3 tests/systemd_center_e2e.py release-candidate "$GITHUB_SHA" management-evidence/systemd-center.json
+      - name: Real systemd relay TLS lifecycle from verified candidate
+        run: sudo python3 tests/systemd_relay_e2e.py release-candidate "$GITHUB_SHA" management-evidence/systemd-relay.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: v10-linux-x86_64-unsigned-candidate
