@@ -1,0 +1,100 @@
+"""Real systemd center lifecycle on a disposable Linux CI VM."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "deploy"))
+from publish_candidate import publish
+
+def run(*args, **kw):
+    return subprocess.check_output(args, text=True, timeout=30, **kw).strip()
+
+def wait(predicate, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.25)
+    raise AssertionError("service condition timeout")
+
+def main():
+    if os.geteuid() != 0 or Path("/proc/1/comm").read_text().strip() != "systemd":
+        raise RuntimeError("requires root on disposable systemd VM")
+    packages, sha, evidence = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+    unit = "localtunnel-v10-ci.service"
+    state = "localtunnel-v10-ci"
+    user = "ltv10ci"
+    unit_path = Path("/run/systemd/system") / unit
+    state_path = Path("/var/lib") / state
+    if unit_path.exists() or state_path.exists() or subprocess.run(["id", user], capture_output=True).returncode == 0:
+        raise RuntimeError("fixture collision")
+    with tempfile.TemporaryDirectory(prefix="lt-service-", dir="/opt") as temp:
+        root = Path(temp)
+        root.chmod(0o755)
+        store = root / "versions"
+        store.mkdir(mode=0o755)
+        for role in ("center", "relay"):
+            archive = packages / f"localtunnel-{role}-linux-x86_64-{sha[:12]}-unsigned.tar.gz"
+            publish(archive, store, role, sha, hashlib.sha256(archive.read_bytes()).hexdigest())
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        binary = store / "center-current/bin/localtunnel-server"
+        created_user = False
+        try:
+            run("useradd", "--system", "--user-group", "--no-create-home", "--shell", "/usr/sbin/nologin", user)
+            created_user = True
+            template = (ROOT / "deploy/systemd/localtunnel-center.service.example").read_text()
+            unit_path.write_text(template.replace("localtunnel-center", state)
+                                 .replace("User="+state, "User="+user)
+                                 .replace("Group="+state, "Group="+user)
+                                 .replace("/opt/localtunnel/center-current/bin/localtunnel-server", str(binary))
+                                 .replace(" 8080", " "+str(port)))
+            run("systemctl", "daemon-reload")
+            run("systemctl", "start", unit)
+            def ready():
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=1) as response:
+                        return response.read() == b"ready"
+                except OSError:
+                    return False
+            def pid():
+                return int(run("systemctl", "show", "-p", "MainPID", "--value", unit))
+            wait(ready)
+            first = pid()
+            assert first > 1
+            uid = int(run("id", "-u", user))
+            assert (Path("/proc") / str(first)).stat().st_uid == uid
+            assert state_path.stat().st_uid == uid and state_path.stat().st_mode & 0o777 == 0o700
+            assert subprocess.run(["runuser", "-u", user, "--", "test", "-w", str(binary)]).returncode != 0
+            assert subprocess.run(["runuser", "-u", user, "--", "test", "-x", str(store/"relay-current/bin/localtunnel-relay")]).returncode == 0
+            os.kill(first, 9)
+            wait(lambda: pid() not in (0, first) and ready())
+            second = pid()
+            run("systemctl", "restart", unit)
+            wait(lambda: pid() not in (0, second) and ready())
+            run("systemctl", "stop", unit)
+            assert pid() == 0 and not ready()
+            evidence.parent.mkdir(parents=True, exist_ok=True)
+            evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
+                private_state=True, immutable_to_service=True, crash_restart=True, manual_restart=True,
+                stop=True, independent_relay_tree=True), indent=2))
+        finally:
+            subprocess.run(["systemctl", "stop", unit], timeout=30, check=False)
+            unit_path.unlink(missing_ok=True)
+            run("systemctl", "daemon-reload")
+            if created_user:
+                import shutil
+                shutil.rmtree(state_path, ignore_errors=True)
+                run("userdel", user)
+
+if __name__ == "__main__":
+    main()
