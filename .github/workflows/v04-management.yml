@@ -8,6 +8,8 @@ on:
       - 'apps/admin/**'
       - 'tests/verify_v04_evidence.py'
       - 'docs/v0.9.md'
+      - 'docs/v1.0.md'
+      - 'tests/release_candidate.py'
       - 'deploy/relay-control-nginx.conf.example'
       - '.github/workflows/v04-management.yml'
   workflow_dispatch:
@@ -105,6 +107,14 @@ jobs:
         run: npm run test:e2e -- ../../crates/server/target/release/localtunnel-server ../../management-evidence/admin-browser.json
       - name: Require complete V0.4 and V0.5 management evidence
         run: python3 tests/verify_v04_evidence.py management-v09 management-evidence
+      - name: Build and verify unsigned Linux release candidate packages
+        run: python3 tests/release_candidate.py "$GITHUB_SHA" release-candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v10-linux-x86_64-unsigned-candidate
+          path: release-candidate/
+          retention-days: 7
+          if-no-files-found: error
       - name: Collect admin dependency lock and build
         if: always()
         run: |
