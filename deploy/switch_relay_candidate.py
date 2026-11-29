@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from candidate_stage_lock import stage_lock
 from stage_candidate import private_dir
 from select_candidate import verify
 
@@ -43,8 +44,10 @@ def switch(root, old, new, unit):
         raise ValueError("invalid transition")
     root = Path(os.path.abspath(root))
     private_dir(root)
-    lock = root/".stage-lock"
-    lock.mkdir(mode=0o700)
+    with stage_lock(root):
+        return switch_locked(root,old,new,unit)
+
+def switch_locked(root,old,new,unit):
     pending = root/"relay-switch-pending"
     made = False
     try:
@@ -65,7 +68,6 @@ def switch(root, old, new, unit):
     finally:
         if made:
             pending.unlink()
-        lock.rmdir()
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)

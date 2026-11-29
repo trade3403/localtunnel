@@ -14,6 +14,7 @@ import shutil
 import stat
 import tarfile
 import tempfile
+from candidate_stage_lock import stage_lock
 
 LIMIT = 128 * 1024 * 1024
 TOTAL = 512 * 1024 * 1024
@@ -64,8 +65,10 @@ def stage(archive, root, role, commit, expected):
     data = read_archive(archive, expected)
     destination = root / (role + "-" + commit)
     # Serialize cooperating installers; never overwrite an existing version.
-    lock = root / ".stage-lock"
-    lock.mkdir(mode=0o700)
+    with stage_lock(root):
+        return stage_locked(data, root, role, commit, destination)
+
+def stage_locked(data, root, role, commit, destination):
     work = None
     try:
         if os.path.lexists(destination):
@@ -110,7 +113,6 @@ def stage(archive, root, role, commit, expected):
     finally:
         if work is not None:
             shutil.rmtree(work)
-        lock.rmdir()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

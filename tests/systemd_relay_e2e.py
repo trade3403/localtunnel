@@ -17,6 +17,8 @@ import urllib.error
 from systemd_center_e2e import ROOT, run, wait, publish
 from upgrade_relay_candidate import upgrade, recover
 from relay_maintenance_journal import read as read_journal
+import switch_relay_candidate as switch_module
+from unittest.mock import patch
 from release_candidate import build
 from stage_candidate import stage
 
@@ -170,6 +172,28 @@ def main():
             assert recover(store,units[1],healthy) is False
             assert read_journal(store)["phase"]=="rolled_back"
             assert (store/"relay-current").readlink()==Path("relay-"+good)
+            # Interrupt inside atomic pointer preparation, while holding
+            # the shared staging lock. The old version remains selected.
+            child=os.fork()
+            if child==0:
+                try:
+                    real_replace=os.replace
+                    def interrupted_replace(src,dst,*args,**kwargs):
+                        if Path(src).name=="relay-switch-pending":
+                            os.kill(os.getpid(),9)
+                        return real_replace(src,dst,*args,**kwargs)
+                    with patch.object(switch_module.os,"replace",side_effect=interrupted_replace):
+                        upgrade(store,good,sha,units[1],healthy)
+                finally:
+                    os._exit(99)
+            _,status=os.waitpid(child,0)
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status)==9
+            assert read_journal(store)["phase"]=="switching"
+            assert (store/"relay-switch-pending").readlink()==Path("relay-"+sha)
+            assert (store/"relay-current").readlink()==Path("relay-"+good)
+            assert recover(store,units[1],healthy) is False
+            assert not os.path.lexists(store/"relay-switch-pending")
+            assert read_journal(store)["phase"]=="rolled_back"
             operator("--relay-revoke",node,1)
             wait(lambda: pid(1)==0)
             time.sleep(6)
@@ -179,7 +203,7 @@ def main():
             evidence.parent.mkdir(parents=True,exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_relay=True,tls_heartbeat=True,distinct_uid=True,
                 center_database_isolation=True,immutable_binary=True,center_restart_recovery=True,
-                manual_relay_restart=True,real_upgrade=True,failed_upgrade_rollback=True,interrupted_upgrade_recovery=True,revocation_no_restart=True,no_token_in_journal=True),indent=2))
+                manual_relay_restart=True,real_upgrade=True,failed_upgrade_rollback=True,interrupted_upgrade_recovery=True,interrupted_pointer_recovery=True,revocation_no_restart=True,no_token_in_journal=True),indent=2))
         finally:
             for unit in reversed(units):
                 subprocess.run(["systemctl","stop",unit],check=False,timeout=30)

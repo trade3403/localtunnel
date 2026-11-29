@@ -12,6 +12,7 @@ on:
       - 'tests/release_candidate.py'
       - 'tests/delivery_index.py'
       - 'deploy/stage_candidate.py'
+      - 'deploy/candidate_stage_lock.py'
       - 'deploy/select_candidate.py'
       - 'deploy/switch_relay_candidate.py'
       - 'deploy/upgrade_relay_candidate.py'

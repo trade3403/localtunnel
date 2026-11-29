@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from candidate_stage_lock import stage_lock
 from stage_candidate import private_dir, REQUIRED, allowed, LIMIT, TOTAL
 
 def verify(root, role, commit):
@@ -45,8 +46,10 @@ def verify(root, role, commit):
 def select(root, role, commit):
     root = Path(os.path.abspath(root))
     private_dir(root)
-    lock = root / ".stage-lock"
-    lock.mkdir(mode=0o700)
+    with stage_lock(root):
+        return select_locked(root, role, commit)
+
+def select_locked(root, role, commit):
     temp = None
     try:
         dest = verify(root, role, commit)
@@ -69,7 +72,6 @@ def select(root, role, commit):
     finally:
         if temp is not None and temp.is_symlink():
             temp.unlink()
-        lock.rmdir()
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)

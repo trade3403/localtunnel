@@ -11,7 +11,8 @@ from select_candidate import verify
 from stage_candidate import private_dir
 from relay_maintenance_journal import begin, advance, sync_dir, read, TERMINAL
 from relay_maintenance_lock import maintenance_lock
-from switch_relay_candidate import offline
+from switch_relay_candidate import offline, switch_locked
+from candidate_stage_lock import stage_lock
 
 def context(root,unit):
     if os.geteuid()!=0 or not re.fullmatch(r"localtunnel-relay(?:-[a-z0-9]+)?\.service",unit):
@@ -91,16 +92,26 @@ def recover(root,unit,healthy):
         current=root/"relay-current"
         if not current.is_symlink() or os.readlink(current) not in ("relay-"+old,"relay-"+new):
             raise ValueError("unexpected recovery pointer")
-        # Legacy stage locks or pending links may belong to another installer.
-        # Never guess ownership or remove them.
-        if any(os.path.lexists(root/name) for name in (".stage-lock","relay-switch-pending")):
-            raise ValueError("staging residue requires operator inspection")
-        advance(root,record,"rolling_back")
-        stop_mask(unit)
-        offline(unit)
-        if os.readlink(current)=="relay-"+new:
-            switch(root,new,old,unit)
-        sync_dir(root)
+        with stage_lock(root):
+            # Only a link matching the recorded transition can be residue
+            # from our interrupted switch. No arbitrary cleanup.
+            pending=root/"relay-switch-pending"
+            if os.path.lexists(pending):
+                target = "relay-"+(new if record["phase"]=="switching" else old)
+                if (record["phase"] not in ("switching","rolling_back")
+                        or not pending.is_symlink() or pending.lstat().st_uid!=os.geteuid()
+                        or os.readlink(pending)!=target
+                        or os.readlink(current)==target):
+                    raise ValueError("unexpected pending pointer")
+            stop_mask(unit)
+            offline(unit)
+            if os.path.lexists(pending):
+                pending.unlink()
+                sync_dir(root)
+            advance(root,record,"rolling_back")
+            if os.readlink(current)=="relay-"+new:
+                switch_locked(root,new,old,unit)
+            sync_dir(root)
         try:
             advance(root,record,"restoring")
             start(unit)
