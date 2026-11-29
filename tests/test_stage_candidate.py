@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 from stage_candidate import stage
+from candidate_stage_lock import stage_lock
 from release_candidate import build
 
 SHA = "a" * 40
@@ -30,7 +31,14 @@ class StageTests(unittest.TestCase):
                 stage(archive, store, "relay", SHA, "0"*64)
             with self.assertRaises(ValueError):
                 stage(archive, store, "relay", "b"*40, digest)
-            self.assertEqual(list(store.iterdir()), [])
+            lock = store / ".stage-flock"
+            self.assertEqual(set(store.iterdir()), {lock})
+            self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+            inode = lock.stat().st_ino
+            with stage_lock(store):
+                with self.assertRaises(BlockingIOError):
+                    stage(archive, store, "relay", SHA, digest)
+            self.assertEqual(lock.stat().st_ino, inode)
             dest = stage(archive, store, "relay", SHA, digest)
             self.assertEqual((dest/"bin/localtunnel-relay").read_bytes(), b"fixture")
             self.assertEqual((dest/"bin/localtunnel-relay").stat().st_mode & 0o777, 0o755)
@@ -38,7 +46,8 @@ class StageTests(unittest.TestCase):
                 stage(archive, store, "relay", SHA, digest)
             with self.assertRaises(ValueError):
                 stage(archive, store, "center", SHA, digest)
-            self.assertEqual(list(store.iterdir()), [dest])
+            self.assertEqual(set(store.iterdir()), {dest, lock})
+            self.assertEqual(lock.stat().st_ino, inode)
             bad = root / "bad.tar.gz"
             with tarfile.open(bad, "w:gz") as tar:
                 item = tarfile.TarInfo("../escape")
@@ -47,7 +56,8 @@ class StageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stage(bad, store, "relay", "c"*40, hashlib.sha256(bad.read_bytes()).hexdigest())
             self.assertFalse((root/"escape").exists())
-            self.assertEqual(list(store.iterdir()), [dest])
+            self.assertEqual(set(store.iterdir()), {dest, lock})
+            self.assertEqual(lock.stat().st_ino, inode)
             link = root / "linked"
             link.symlink_to(store, target_is_directory=True)
             with self.assertRaises(ValueError):
@@ -62,7 +72,7 @@ def real_packages(directory, sha):
             dest = stage(archive, root, role, sha, digest)
             binary = dest / ("bin/localtunnel-server" if role == "center" else "bin/localtunnel-relay")
             assert binary.read_bytes()[:4] == b"\x7fELF" and os.access(binary, os.X_OK)
-        assert len(list(root.iterdir())) == 2
+        assert {p.name for p in root.iterdir()} == {".stage-flock", "center-"+sha, "relay-"+sha}
 
 if __name__ == "__main__":
     if len(sys.argv) == 3:
