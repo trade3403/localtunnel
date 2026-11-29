@@ -2,7 +2,7 @@
 use sha2::{Digest,Sha256};
 use std::io::{Read,Write};
 use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
-use std::{ffi::CString,fs,io,path::{Path,PathBuf},os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,PermissionsExt}},time::Duration};
+use std::{ffi::CString,fs,io,path::{Path,PathBuf},os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,PermissionsExt,OpenOptionsExt}},time::Duration};
 
 type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 const MAX_BYTES:u64=256*1024*1024;
@@ -158,7 +158,7 @@ async fn run_with_migrator(source:&Path,dest:&Path,restore:bool,expected_digest:
     let verified_input=stage.0.join("verified-input.sqlite3");
     let input=if let Some(expected)=expected_digest {
         let mut reader=fs::File::open(&input)?.take(MAX_BYTES+1);
-        let mut writer=fs::OpenOptions::new().write(true).create_new(true).open(&verified_input)?;
+        let mut writer=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&verified_input)?;
         let mut hash=Sha256::new();
         let mut buf=[0u8;65536];
         let mut total=0u64;
@@ -183,6 +183,9 @@ async fn run_with_migrator(source:&Path,dest:&Path,restore:bool,expected_digest:
         standalone(&verified_input)?;
         fs::remove_file(&verified_input)?;
     }
+    // VACUUM INTO creates a new file inside our exclusively owned 0700
+    // staging directory. Explicit mode also covers callers without CLI umask.
+    fs::set_permissions(&output,fs::Permissions::from_mode(0o600))?;
     standalone(&output)?;
     let mut copy=connect(&output,false).await?;
     if upgrade{
@@ -226,7 +229,7 @@ async fn run_with_migrator(source:&Path,dest:&Path,restore:bool,expected_digest:
     // Verified recovery is deliberately inert until the trusted operator
     // confirms external fencing. Every restore requires this gate.
     if restore{
-        fs::OpenOptions::new().write(true).create_new(true).open(stage.0.join(PENDING))?.sync_all()?;
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(stage.0.join(PENDING))?.sync_all()?;
     }
     fs::File::open(&stage.0)?.sync_all()?;
     publish(&stage.0,&dest)?;

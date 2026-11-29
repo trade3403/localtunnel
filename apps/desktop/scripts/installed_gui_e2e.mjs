@@ -292,7 +292,8 @@ try {
   const data=join(work,'management')
   await mkdir(data)
   const password=randomBytes(24).toString('hex')
-  execFileSync(control,['--init-admin',data],{input:JSON.stringify({username:'operator',password}),stdio:['pipe','ignore','ignore'],timeout:30000,windowsHide:true})
+  // Debug-build Argon2 and first SQLite migration can be slow on hosted Windows.
+  execFileSync(control,['--init-admin',data],{input:JSON.stringify({username:'operator',password}),stdio:['pipe','ignore','ignore'],timeout:90000,windowsHide:true})
   const tempPort=tcpServer()
   const managementPort=await listen(tempPort);await close(tempPort)
   management=launch(control,[data,String(managementPort)])
