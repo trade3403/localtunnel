@@ -1,4 +1,6 @@
 //! Trusted local Linux snapshot and new-directory recovery. No HTTP surface.
+use sha2::{Digest,Sha256};
+use std::io::{Read,Write};
 use sqlx::{Connection,SqliteConnection,sqlite::SqliteConnectOptions};
 use std::{ffi::CString,fs,io,path::{Path,PathBuf},os::unix::{ffi::OsStrExt,fs::{DirBuilderExt,MetadataExt,PermissionsExt}},time::Duration};
 
@@ -77,7 +79,12 @@ fn publish(stage:&Path,dest:&Path)->Result<()>{
     }
     Ok(())
 }
-pub async fn run(source:&Path,dest:&Path,restore:bool)->Result<()>{
+pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>)->Result<Option<String>>{
+    if let Some(value)=expected_digest {
+        if !restore || value.len()!=64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("invalid expected SHA-256".into())
+        }
+    }
     let source=private_dir(source)?;
     let name=dest.file_name().and_then(|v|v.to_str()).ok_or("invalid destination name")?;
     if name.is_empty()||name.len()>64||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){
@@ -112,11 +119,35 @@ pub async fn run(source:&Path,dest:&Path,restore:bool)->Result<()>{
     fs::DirBuilder::new().mode(0o700).create(&stage)?;
     let stage=Staging(stage);
     let output=stage.0.join(if restore{CONTROL}else{SNAPSHOT});
+    // Verify the exact private copy subsequently consumed by SQLite.
+    let verified_input=stage.0.join("verified-input.sqlite3");
+    let input=if let Some(expected)=expected_digest {
+        let mut reader=fs::File::open(&input)?.take(MAX_BYTES+1);
+        let mut writer=fs::OpenOptions::new().write(true).create_new(true).open(&verified_input)?;
+        let mut hash=Sha256::new();
+        let mut buf=[0u8;65536];
+        let mut total=0u64;
+        loop {
+            let n=reader.read(&mut buf)?;
+            if n==0{break}
+            total+=n as u64;
+            if total>MAX_BYTES{return Err("source budget exceeded".into())}
+            hash.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        drop(writer);
+        if hex::encode(hash.finalize())!=expected{return Err("snapshot SHA-256 mismatch".into())}
+        verified_input.clone()
+    }else{input};
     let mut src=connect(&input,true).await?;
     // SQLite performs a consistent snapshot, including committed WAL data;
     // never copy a live main file alone. Bound parameters, no SQL path interpolation.
     sqlx::query("VACUUM INTO ?").bind(output.to_str().ok_or("invalid snapshot path")?).execute(&mut src).await?;
     src.close().await?;
+    if expected_digest.is_some(){
+        standalone(&verified_input)?;
+        fs::remove_file(&verified_input)?;
+    }
     standalone(&output)?;
     let mut copy=connect(&output,false).await?;
     validate(&mut copy).await?;
@@ -144,11 +175,17 @@ pub async fn run(source:&Path,dest:&Path,restore:bool)->Result<()>{
     }
     copy.close().await?;
     standalone(&output)?;
+    let digest=if restore{None}else{
+        let mut file=fs::File::open(&output)?;
+        let mut hash=Sha256::new();
+        io::copy(&mut file,&mut hash)?;
+        Some(hex::encode(hash.finalize()))
+    };
     fs::File::open(&output)?.sync_all()?;
     fs::File::open(&stage.0)?.sync_all()?;
     publish(&stage.0,&dest)?;
     // If parent sync fails publication may already have occurred; never
     // remove a published destination on an uncertain durability outcome.
     fs::File::open(&parent)?.sync_all()?;
-    Ok(())
+    Ok(digest)
 }

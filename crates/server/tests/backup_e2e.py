@@ -111,7 +111,10 @@ try:
                 assert Path(str(dbpath)+"-wal").stat().st_size>0
                 db.execute("UPDATE devices SET name='uncommitted name' WHERE id=?",(did,))
                 # A read-only snapshot may coexist with a WAL writer.
-                assert command("--backup-db",live,backup).returncode==0
+                result=command("--backup-db",live,backup)
+                assert result.returncode==0
+                digest_line=next(line for line in result.stdout.decode().splitlines() if line.startswith("snapshot_sha256="))
+                trusted=digest_line.split("=",1)[1]
                 db.rollback()
             snap=backup/"snapshot.sqlite3"
             assert backup.stat().st_mode&0o777==0o700 and snap.stat().st_mode&0o777==0o600
@@ -124,6 +127,7 @@ try:
                 assert db.execute("SELECT request_id,state FROM runtime_requests WHERE mapping_id=?",(http["id"],)).fetchone()==(queued["request_id"],"queued")
                 assert db.execute("SELECT verified_at,verification_token FROM domains WHERE id=?",(domain["id"],)).fetchone()==(verified["verified_at"],domain["txt_value"].split("=",1)[1])
             before=hashlib.sha256(snap.read_bytes()).digest()
+            assert trusted==before.hex()
             assert command("--backup-db",live,backup).returncode!=0
             assert hashlib.sha256(snap.read_bytes()).digest()==before
             assert call(base,"auth/me",token=admin)["username"]=="operator"
@@ -133,7 +137,8 @@ try:
             call(base,"auth/logout","POST",admin,status=204)
         finally:
             stop(proc)
-        assert command("--restore-db",backup,restored).returncode==0
+        assert command("--restore-db-verified",backup,restored,trusted).returncode==0
+        assert sorted(p.name for p in restored.iterdir())==["control.sqlite3"]
         assert hashlib.sha256(snap.read_bytes()).digest()==before
         recovered=restored/"control.sqlite3"
         assert recovered.stat().st_mode&0o777==0o600
@@ -236,6 +241,20 @@ try:
         assert hashlib.sha256(oversized_snap.read_bytes()).digest()==before
         assert not list(root.glob(".snapshot-*"))
         report["snapshot_size_and_sidecar_admission_recovery"]=True
+        changed=root/"changed"
+        changed.mkdir(mode=0o700)
+        changed_snap=changed/"snapshot.sqlite3"
+        changed_snap.write_bytes(snap.read_bytes())
+        changed_snap.chmod(0o600)
+        with closing(sqlite3.connect(changed_snap)) as db:
+            db.execute("UPDATE devices SET name='modified snapshot'")
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        for source,digest in [(changed,trusted),(backup,"0"*64),(backup,"invalid")]:
+            rejected=command("--restore-db-verified",source,missing,digest)
+            assert rejected.returncode!=0 and not missing.exists()
+            assert not list(root.glob(".snapshot-*"))
+        report["trusted_snapshot_digest_and_valid_tamper_rejection"]=True
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")

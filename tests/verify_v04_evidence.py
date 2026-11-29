@@ -248,6 +248,7 @@ REQUIRED["management-v05"] = {
         "corrupt_schema_symlink_and_existing_destination_refused",
         "restored_runtime_and_domain_authority_cleared",
         "snapshot_size_and_sidecar_admission_recovery",
+        "trusted_snapshot_digest_and_valid_tamper_rejection",
     ],
     "load.json": [
         "real_sustained_mixed_management_workload",

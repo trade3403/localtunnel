@@ -122,21 +122,27 @@ fn data_path(dir: &Path) -> io::Result<PathBuf> {
 async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let backup_db = args.first().is_some_and(|a| a=="--backup-db");
-    let restore_db = args.first().is_some_and(|a| a=="--restore-db");
+    let verified_restore = args.first().is_some_and(|a| a=="--restore-db-verified");
+    let restore_db = verified_restore || args.first().is_some_and(|a| a=="--restore-db");
     if backup_db || restore_db {
-        if args.len()!=3{return Err("usage: --backup-db <data-dir> <new-backup-dir> | --restore-db <backup-dir> <new-data-dir>".into())}
+        if args.len()!=(if verified_restore{4}else{3}){return Err("usage: --backup-db <data-dir> <new-backup-dir> | --restore-db <backup-dir> <new-data-dir> | --restore-db-verified <backup-dir> <new-data-dir> <trusted-sha256>".into())}
         #[cfg(target_os = "linux")]
         {
-            if let Err(error) = backup::run(Path::new(&args[1]),Path::new(&args[2]),restore_db).await {
+            let expected=if verified_restore{Some(args[3].to_str().ok_or("invalid expected SHA-256")?)}else{None};
+            match backup::run(Path::new(&args[1]),Path::new(&args[2]),restore_db,expected).await {
+                Ok(digest)=>{if let Some(digest)=digest{println!("snapshot_sha256={digest}");}},
+                Err(error)=>{
                 // Trusted local maintenance CLI only: expose fixed admission
                 // reasons, never raw SQL, paths, credentials or OS errors.
                 match error.to_string().as_str() {
                     "source budget exceeded" => eprintln!("source budget exceeded"),
                     "unsafe or oversized database file" => eprintln!("unsafe or oversized database file"),
                     "destination or sidecar already exists" => eprintln!("destination or sidecar already exists"),
+                    "snapshot SHA-256 mismatch" => eprintln!("snapshot SHA-256 mismatch"),
                     _ => {}
                 }
                 return Err(error);
+                }
             }
             println!("verified database snapshot published");
             return Ok(())
