@@ -250,6 +250,7 @@ REQUIRED["management-v05"] = {
         "snapshot_size_and_sidecar_admission_recovery",
         "trusted_snapshot_digest_and_valid_tamper_rejection",
         "verified_recovery_requires_offline_activation",
+        "all_restore_paths_require_digest_and_activation",
     ],
     "load.json": [
         "real_sustained_mixed_management_workload",

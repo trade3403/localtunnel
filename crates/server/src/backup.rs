@@ -100,6 +100,7 @@ fn publish(stage:&Path,dest:&Path)->Result<()>{
     Ok(())
 }
 pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>)->Result<Option<String>>{
+    if restore && expected_digest.is_none(){return Err("trusted snapshot SHA-256 required".into())}
     if let Some(value)=expected_digest {
         if !restore || value.len()!=64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return Err("invalid expected SHA-256".into())
@@ -205,8 +206,8 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
     };
     fs::File::open(&output)?.sync_all()?;
     // Verified recovery is deliberately inert until the trusted operator
-    // confirms external fencing. Legacy restore is a development-only path.
-    if restore && expected_digest.is_some(){
+    // confirms external fencing. Every restore requires this gate.
+    if restore{
         fs::OpenOptions::new().write(true).create_new(true).open(stage.0.join(PENDING))?.sync_all()?;
     }
     fs::File::open(&stage.0)?.sync_all()?;

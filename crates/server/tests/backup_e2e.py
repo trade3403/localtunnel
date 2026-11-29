@@ -189,25 +189,27 @@ try:
             report["real_restored_login_mapping_and_stale_credentials_rejected"]=True
         finally:
             stop(proc)
-        assert command("--restore-db",backup,restored).returncode!=0
-        assert command("--restore-db",backup,live).returncode!=0
+        assert command("--restore-db",backup,root/"unverified").returncode!=0
+        assert not (root/"unverified").exists()
+        assert command("--restore-db",backup,restored,trusted).returncode!=0
+        assert command("--restore-db",backup,live,trusted).returncode!=0
         empty=root/"empty"
         empty.mkdir(mode=0o700)
-        assert command("--restore-db",backup,empty).returncode!=0 and not list(empty.iterdir())
+        assert command("--restore-db",backup,empty,trusted).returncode!=0 and not list(empty.iterdir())
         bad=root/"bad"
         bad.mkdir(mode=0o700)
         badsnap=bad/"snapshot.sqlite3"
         badsnap.write_bytes(b"corrupt")
         badsnap.chmod(0o600)
         missing=root/"missing"
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         badsnap.write_bytes(snap.read_bytes())
         with sqlite3.connect(badsnap) as db:
             db.execute("CREATE TABLE unexpected(x)")
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         badsnap.unlink()
         badsnap.symlink_to(snap)
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         assert not list(root.glob(".snapshot-*"))
         assert hashlib.sha256(snap.read_bytes()).digest()==before
         report["corrupt_schema_symlink_and_existing_destination_refused"]=True
@@ -237,7 +239,7 @@ try:
         with oversized_snap.open("wb") as f:
             f.truncate(cap+1)
         oversized_snap.chmod(0o600)
-        rejected=command("--restore-db",oversized,missing)
+        rejected=command("--restore-db",oversized,missing,trusted)
         assert rejected.returncode!=0 and b"unsafe or oversized database file" in rejected.stderr
         assert not missing.exists() and oversized_snap.stat().st_size==cap+1
         oversized_snap.unlink()
@@ -245,11 +247,14 @@ try:
         oversized_snap.chmod(0o600)
         side=oversized/"snapshot.sqlite3-wal"
         side.touch(mode=0o600)
-        rejected=command("--restore-db",oversized,missing)
+        rejected=command("--restore-db",oversized,missing,trusted)
         assert rejected.returncode!=0 and b"destination or sidecar already exists" in rejected.stderr
         assert side.exists() and not missing.exists()
         side.unlink()
-        assert command("--restore-db",oversized,root/"bounded-restored").returncode==0
+        assert command("--restore-db",oversized,root/"bounded-restored",trusted).returncode==0
+        assert (root/"bounded-restored"/"recovery-pending").exists()
+        assert command(root/"bounded-restored","0").returncode!=0
+        report["all_restore_paths_require_digest_and_activation"]=True
         assert hashlib.sha256(oversized_snap.read_bytes()).digest()==before
         assert not list(root.glob(".snapshot-*"))
         report["snapshot_size_and_sidecar_admission_recovery"]=True
