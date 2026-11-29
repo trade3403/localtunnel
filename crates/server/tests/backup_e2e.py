@@ -156,6 +156,8 @@ try:
             call(base,"devices/"+did+"/identity",token=device["device_token"],status=401)
             enroll(base,pending,401)
             fresh=login(base)
+            with closing(sqlite3.connect(recovered)) as db:
+                assert db.execute("SELECT count(*) FROM nodes WHERE enabled=1").fetchone()==(0,)
             assert call(base,"mappings/"+mid,token=fresh)==mapping
             assert call(base,"devices",token=fresh)[0]["enabled"] is False
             fresh_device=enroll(base,issue(base,fresh))

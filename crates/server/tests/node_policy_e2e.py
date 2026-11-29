@@ -196,16 +196,22 @@ try:
         try:
             call(base,policy,401,fresh)
             h=health(restored,a)
-            assert h["health"]=="revoked" and h["candidate_capacity"]==0 and h["approved_capacity"]==7 and h["region"]=="us-east" and h["policy_revision"]==6
+            assert h["health"]=="disabled" and h["candidate_capacity"]==0 and h["approved_capacity"]==7 and h["region"]=="us-east" and h["policy_revision"]==6
             with sqlite3.connect(restored/"control.sqlite3") as db:
                 assert db.execute("SELECT count(*) FROM relay_heartbeat").fetchone()==(0,)
                 assert db.execute("SELECT generation,event FROM relay_identity_audit WHERE node_id=? ORDER BY seq DESC LIMIT 1",(a,)).fetchone()==(7,"revoked")
                 assert db.execute("SELECT count(*) FROM node_policy_audit").fetchone()==(5,)
                 assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+            with sqlite3.connect(restored/"control.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM nodes WHERE enabled=1").fetchone()==(0,)
+            command(restored,"--set-node-enabled",a,"true")
+            assert health(restored,a)["health"]=="revoked"
+            call(base,policy,401,fresh)
             report["real_node_policy_restore_revokes_snapshot_credentials"]=True
+            report["restored_nodes_require_explicit_readmission"]=True
         finally:
             stop(p)
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==5 and all(report.values())
+assert len(report)==6 and all(report.values())

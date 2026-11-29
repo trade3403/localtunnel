@@ -162,6 +162,8 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
             "UPDATE relay_grants SET revoked_at=unixepoch() WHERE revoked_at IS NULL",
             "UPDATE relay_budget_grants SET revoked_at=max(issued_at,unixepoch()) WHERE revoked_at IS NULL",
             "DELETE FROM relay_heartbeat",
+            // Require explicit local operator re-admission of every node.
+            "UPDATE nodes SET enabled=0 WHERE enabled=1",
             "DELETE FROM admin_sessions",
             "DELETE FROM device_pairings",
             "DELETE FROM device_status",
