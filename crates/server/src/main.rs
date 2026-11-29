@@ -121,6 +121,17 @@ fn data_path(dir: &Path) -> io::Result<PathBuf> {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a=="--activate-restored-db"){
+        if args.len()!=3{return Err("usage: --activate-restored-db <data-dir> <offline-confirmation>".into())}
+        #[cfg(target_os = "linux")]
+        {
+            backup::activate(Path::new(&args[1]),args[2].to_str().ok_or("invalid confirmation")?)?;
+            println!("recovered database activation recorded");
+            return Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("database recovery activation is Linux-only".into());
+    }
     let backup_db = args.first().is_some_and(|a| a=="--backup-db");
     let verified_restore = args.first().is_some_and(|a| a=="--restore-db-verified");
     let restore_db = verified_restore || args.first().is_some_and(|a| a=="--restore-db");
@@ -191,6 +202,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     })?;
     let port: u16 = if operator { 0 } else { args[1].to_str().ok_or("invalid port")?.parse()? };
     let root=database.parent().ok_or("invalid data directory")?.to_path_buf();
+    #[cfg(target_os = "linux")]
+    backup::require_activated(&root)?;
     if prune_logs{
         let count=preview::prune_gateway_logs(&root,args[2].to_str().ok_or("invalid prefix")?)?;
         println!("removed {count} expired numeric gateway logs");

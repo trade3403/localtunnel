@@ -138,7 +138,17 @@ try:
         finally:
             stop(proc)
         assert command("--restore-db-verified",backup,restored,trusted).returncode==0
-        assert sorted(p.name for p in restored.iterdir())==["control.sqlite3"]
+        assert sorted(p.name for p in restored.iterdir())==["control.sqlite3","recovery-pending"]
+        marker=restored/"recovery-pending"
+        assert marker.stat().st_mode&0o777==0o600
+        assert command(restored,"0").returncode!=0
+        assert command("--add-node",restored,"blocked").returncode!=0
+        assert command("--activate-restored-db",restored,"incorrect").returncode!=0
+        assert marker.exists()
+        assert command("--activate-restored-db",restored,"old_center_and_all_data_planes_stopped_leases_expired_ports_clean").returncode==0
+        assert not marker.exists()
+        assert command("--activate-restored-db",restored,"old_center_and_all_data_planes_stopped_leases_expired_ports_clean").returncode!=0
+        report["verified_recovery_requires_offline_activation"]=True
         assert hashlib.sha256(snap.read_bytes()).digest()==before
         recovered=restored/"control.sqlite3"
         assert recovered.stat().st_mode&0o777==0o600

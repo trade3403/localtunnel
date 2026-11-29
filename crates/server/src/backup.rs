@@ -8,6 +8,26 @@ type Result<T>=std::result::Result<T,Box<dyn std::error::Error>>;
 const MAX_BYTES:u64=256*1024*1024;
 const SNAPSHOT:&str="snapshot.sqlite3";
 const CONTROL:&str="control.sqlite3";
+const PENDING:&str="recovery-pending";
+
+pub fn require_activated(root:&Path)->Result<()>{
+    absent(&root.join(PENDING)).map_err(|_|"recovered database requires explicit activation".into())
+}
+
+pub fn activate(root:&Path,confirmation:&str)->Result<()>{
+    if confirmation!="old_center_and_all_data_planes_stopped_leases_expired_ports_clean"{
+        return Err("explicit offline recovery confirmation required".into())
+    }
+    let root=private_dir(root)?;
+    standalone(&root.join(CONTROL))?;
+    let marker=root.join(PENDING);
+    if regular(&marker)?!=0 || fs::symlink_metadata(&marker)?.permissions().mode()&0o777!=0o600{
+        return Err("invalid recovery marker".into())
+    }
+    fs::remove_file(&marker)?;
+    fs::File::open(&root)?.sync_all()?;
+    Ok(())
+}
 
 fn private_dir(path:&Path)->Result<PathBuf>{
     let m=fs::symlink_metadata(path)?;
@@ -184,6 +204,11 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
         Some(hex::encode(hash.finalize()))
     };
     fs::File::open(&output)?.sync_all()?;
+    // Verified recovery is deliberately inert until the trusted operator
+    // confirms external fencing. Legacy restore is a development-only path.
+    if restore && expected_digest.is_some(){
+        fs::OpenOptions::new().write(true).create_new(true).open(stage.0.join(PENDING))?.sync_all()?;
+    }
     fs::File::open(&stage.0)?.sync_all()?;
     publish(&stage.0,&dest)?;
     // If parent sync fails publication may already have occurred; never

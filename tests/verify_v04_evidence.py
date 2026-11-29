@@ -249,6 +249,7 @@ REQUIRED["management-v05"] = {
         "restored_runtime_and_domain_authority_cleared",
         "snapshot_size_and_sidecar_admission_recovery",
         "trusted_snapshot_digest_and_valid_tamper_rejection",
+        "verified_recovery_requires_offline_activation",
     ],
     "load.json": [
         "real_sustained_mixed_management_workload",
