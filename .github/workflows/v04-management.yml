@@ -14,6 +14,8 @@ on:
       - 'deploy/stage_candidate.py'
       - 'deploy/candidate_stage_lock.py'
       - 'deploy/select_candidate.py'
+      - 'deploy/center_pair.py'
+      - 'tests/test_center_pair.py'
       - 'deploy/switch_relay_candidate.py'
       - 'deploy/upgrade_relay_candidate.py'
       - 'deploy/relay_maintenance_lock.py'
@@ -130,6 +132,7 @@ jobs:
           python3 tests/delivery_index.py fragment release-candidate linux-x86_64 "$GITHUB_SHA"
           python3 tests/test_stage_candidate.py
           python3 tests/test_select_candidate.py
+          python3 tests/test_center_pair.py
           sudo python3 tests/test_switch_relay_candidate.py
           python3 tests/test_relay_maintenance_journal.py
           python3 tests/test_stage_candidate.py release-candidate "$GITHUB_SHA"

@@ -1,0 +1,87 @@
+"""Offline center pair registry. No service activation or database migration.
+
+Trusted root operator must independently stop center and all data planes.
+One root-owned pointer selects a version AND its private state directory.
+This module is not yet wired to systemd; it never starts a service.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from candidate_stage_lock import stage_lock
+from stage_candidate import private_dir
+from select_candidate import verify
+
+def pair_name(commit, generation):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        raise ValueError("invalid pair identity")
+    return "center-pair-"+commit+"-"+generation
+
+def sync_dir(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def read_pair(root, name):
+    if not re.fullmatch(r"center-pair-[0-9a-f]{40}-[0-9a-f]{32}",name):
+        raise ValueError("invalid pair name")
+    path=root/name
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600 or not 0<st.st_size<=4096:
+        raise ValueError("unsafe pair record")
+    value=json.loads(path.read_text())
+    if set(value)!={"commit","generation","state"} or pair_name(value["commit"],value["generation"])!=name:
+        raise ValueError("invalid pair record")
+    state=Path(value["state"])
+    if not state.is_absolute() or state.name!="state-"+value["generation"] or str(state)!=str(state.resolve(strict=True)):
+        raise ValueError("invalid state directory")
+    st=state.lstat()
+    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o700:
+        raise ValueError("unsafe state directory")
+    return value
+
+def register(root, commit, generation, state):
+    root=Path(os.path.abspath(root))
+    private_dir(root)
+    name=pair_name(commit,generation)
+    state=Path(state)
+    if not state.is_absolute() or state.name!="state-"+generation or str(state)!=str(state.resolve(strict=True)):
+        raise ValueError("invalid state directory")
+    st=state.lstat()
+    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o700:
+        raise ValueError("unsafe state directory")
+    with stage_lock(root):
+        verify(root,"center",commit)
+        path=root/name
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"w") as out:
+            json.dump(dict(commit=commit,generation=generation,state=str(state)),out)
+            out.flush()
+            os.fsync(out.fileno())
+        sync_dir(root)
+    return name
+
+def select_pair(root, expected, target):
+    root=Path(os.path.abspath(root))
+    private_dir(root)
+    with stage_lock(root):
+        current=root/"center-pair-current"
+        pending=root/"center-pair-pending"
+        if os.path.lexists(pending):
+            raise ValueError("unexpected pending pair")
+        if os.path.lexists(current):
+            if not current.is_symlink() or current.lstat().st_uid!=os.geteuid() or os.readlink(current)!=expected:
+                raise ValueError("current pair changed")
+            old=read_pair(root,expected)
+            verify(root,"center",old["commit"])
+        elif expected is not None:
+            raise ValueError("missing current pair")
+        new=read_pair(root,target)
+        verify(root,"center",new["commit"])
+        if expected is not None and old["state"]==new["state"]:
+            raise ValueError("transition requires separate state")
+        pending.symlink_to(target)
+        os.replace(pending,current)
+        sync_dir(root)
+        return new
