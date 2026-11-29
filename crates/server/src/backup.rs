@@ -190,6 +190,15 @@ async fn run_with_migrator(source:&Path,dest:&Path,restore:bool,expected_digest:
     let mut copy=connect(&output,false).await?;
     if upgrade{
         validate_version(&mut copy,true).await?;
+        #[cfg(test)]
+        if std::env::var_os("LT_TEST_INTERRUPTED_UPGRADE_ROOT").is_some(){
+            let prefix=sqlx::migrate::Migrator{
+                migrations:std::borrow::Cow::Owned(crate::MIGRATOR.iter().take(20).cloned().collect()),
+                ..sqlx::migrate::Migrator::DEFAULT
+            };
+            prefix.run(&mut copy).await?;
+            fs::write(stage.0.join("test-migration-20-committed"),b"20")?;
+        }
         migrator.run(&mut copy).await?;
     }
     validate(&mut copy).await?;
@@ -244,6 +253,84 @@ mod migration_failure_tests {
     use super::*;
     use sqlx::migrate::{Migration,MigrationType,Migrator};
     use std::borrow::Cow;
+
+    // Separate test process: stop only after a genuine pending migration has
+    // committed, before any candidate publication. Never reachable in release CLI.
+    #[tokio::test]
+    async fn interrupted_upgrade_child() -> Result<()> {
+        let Some(root)=std::env::var_os("LT_TEST_INTERRUPTED_UPGRADE_ROOT") else{return Ok(())};
+        let root=PathBuf::from(root);
+        let digest=hex::encode(Sha256::digest(fs::read(root.join("backup").join(SNAPSHOT))?));
+        let mut migrations:Vec<_>=crate::MIGRATOR.iter().take(20).cloned().collect();
+        // SQLite executes this long bounded recursive statement in the next
+        // migration transaction. The parent observes migration 20 on disk.
+        migrations.push(Migration::new(21,Cow::Borrowed("test interruption"),MigrationType::Simple,Cow::Borrowed("CREATE TABLE interrupted_work(id INTEGER PRIMARY KEY); UPDATE nodes SET name='interrupted'; WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100000000) SELECT sum(n) FROM seq;"),false));
+        let migrator=Migrator{migrations:Cow::Owned(migrations),..Migrator::DEFAULT};
+        run_with_migrator(&root.join("backup"),&root.join("recovered"),true,Some(&digest),true,&migrator).await?;
+        Err("interruption child unexpectedly completed".into())
+    }
+
+    #[tokio::test]
+    async fn killed_upgrade_never_publishes_and_can_retry() -> Result<()> {
+        let parent=std::env::temp_dir().join(format!("lt-kill-upgrade-{}",hex::encode(crate::auth::random::<16>().map_err(|_|"random generation failed")?)));
+        fs::DirBuilder::new().mode(0o700).create(&parent)?;
+        let _cleanup=Staging(parent.clone());
+        let source=parent.join("backup");
+        fs::DirBuilder::new().mode(0o700).create(&source)?;
+        let snapshot=source.join(SNAPSHOT);
+        let mut db=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&snapshot).create_if_missing(true).foreign_keys(true)).await?;
+        let prefix=Migrator{migrations:Cow::Owned(crate::MIGRATOR.iter().take(19).cloned().collect()),..Migrator::DEFAULT};
+        prefix.run(&mut db).await?;
+        sqlx::query("INSERT INTO nodes(id,name) VALUES ('legacy-node','original')").execute(&mut db).await?;
+        db.close().await?;
+        fs::set_permissions(&snapshot,fs::Permissions::from_mode(0o600))?;
+        let original=fs::read(&snapshot)?;
+        let digest=hex::encode(Sha256::digest(&original));
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+        let mut child=ChildGuard(std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","backup::migration_failure_tests::interrupted_upgrade_child","--nocapture"])
+            .env("LT_TEST_INTERRUPTED_UPGRADE_ROOT",&parent)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?);
+        let deadline=std::time::Instant::now()+Duration::from_secs(20);
+        let abandoned=loop{
+            assert!(child.0.try_wait()?.is_none(),"migration child exited before interruption");
+            let mut observed=None;
+            for entry in fs::read_dir(&parent)?{
+                let entry=entry?;
+                if !entry.file_name().to_string_lossy().starts_with(".snapshot-"){continue}
+                let file=entry.path().join(CONTROL);
+                // A rollback journal created after migration 20 indicates
+                // that the next migration has begun writing its transaction.
+                if entry.path().join("test-migration-20-committed").is_file() && file.with_file_name("control.sqlite3-journal").metadata().is_ok_and(|m|m.len()>512){
+                    observed=Some(entry.path());
+                    break
+                }
+            }
+            if let Some(path)=observed{break path}
+            assert!(std::time::Instant::now()<deadline,"no active migration journal observed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        child.0.kill()?;
+        let status=child.0.wait()?;
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(),Some(libc::SIGKILL));
+        let dest=parent.join("recovered");
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&snapshot)?,original);
+        assert!(abandoned.is_dir());
+        // Never resume or publish abandoned bytes. A fresh staging directory
+        // is used on retry; cleanup of orphaned directories is separate.
+        run(&source,&dest,true,Some(&digest),true).await?;
+        assert!(dest.join(PENDING).is_file());
+        assert!(abandoned.is_dir());
+        let mut recovered=connect(&dest.join(CONTROL),true).await?;
+        validate(&mut recovered).await?;
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT name FROM nodes WHERE id='legacy-node'").fetch_one(&mut recovered).await?,"original");
+        recovered.close().await?;
+        assert_eq!(fs::read(&snapshot)?,original);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_sql_migration_never_publishes_and_can_retry() -> Result<()> {
