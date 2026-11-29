@@ -381,6 +381,7 @@ REQUIRED["management-v09"] = {
         "real_node_health_capacity_and_generation",
         "real_node_policy_restore_revokes_snapshot_credentials",
         "isolated_historical_upgrade_and_rejected_checksum",
+        "offline_exact_executable_schema_preflight",
         "restored_nodes_require_explicit_readmission",
         "real_owner_node_overview_health_and_cursor",
     ],

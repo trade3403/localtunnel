@@ -121,6 +121,17 @@ fn data_path(dir: &Path) -> io::Result<PathBuf> {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a=="--check-db-version"){
+        if args.len()!=2{return Err("usage: --check-db-version <offline-data-dir>".into())}
+        #[cfg(target_os = "linux")]
+        {
+            backup::check_current(Path::new(&args[1])).await?;
+            println!("database schema matches executable");
+            return Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("offline database version check is Linux-only".into());
+    }
     if args.first().is_some_and(|a| a=="--activate-restored-db"){
         if args.len()!=3{return Err("usage: --activate-restored-db <data-dir> <offline-confirmation>".into())}
         #[cfg(target_os = "linux")]

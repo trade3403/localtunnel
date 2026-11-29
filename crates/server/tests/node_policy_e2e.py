@@ -118,6 +118,37 @@ try:
         assert not failed.exists() and hashlib.sha256(badsnap.read_bytes()).hexdigest()==bad_digest
         assert not list(parent.glob(".snapshot-*"))
         report["isolated_historical_upgrade_and_rejected_checksum"]=True
+        # Maintenance preflight must not create or migrate a database.
+        historical_bytes=dbpath.read_bytes()
+        command(root,"--check-db-version",ok=False)
+        assert dbpath.read_bytes()==historical_bytes
+        empty=parent/"missing-db"
+        empty.mkdir(mode=0o700)
+        command(empty,"--check-db-version",ok=False)
+        assert not list(empty.iterdir())
+        current=upgraded/"control.sqlite3"
+        current_bytes=current.read_bytes()
+        assert command(upgraded,"--check-db-version")=="database schema matches executable"
+        assert current.read_bytes()==current_bytes
+        assert (upgraded/"recovery-pending").exists()
+        # Even valid SQLite files with future or tampered migration records
+        # cannot pass the executable-specific offline admission check.
+        future=parent/"future-db"
+        future.mkdir(mode=0o700)
+        future_db=future/"control.sqlite3"
+        future_db.write_bytes(current_bytes)
+        future_db.chmod(0o600)
+        with sqlite3.connect(future_db) as db:
+            db.execute("UPDATE _sqlx_migrations SET version=9999 WHERE version=(SELECT max(version) FROM _sqlx_migrations)")
+        before=future_db.read_bytes()
+        command(future,"--check-db-version",ok=False)
+        assert future_db.read_bytes()==before
+        sidecar=upgraded/"control.sqlite3-wal"
+        sidecar.touch(mode=0o600)
+        command(upgraded,"--check-db-version",ok=False)
+        sidecar.unlink()
+        assert current.read_bytes()==current_bytes
+        report["offline_exact_executable_schema_preflight"]=True
         p,base=launch(root)
         try:
             with sqlite3.connect(dbpath) as db:
@@ -246,4 +277,4 @@ try:
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==7 and all(report.values())
+assert len(report)==8 and all(report.values())

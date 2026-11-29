@@ -29,6 +29,17 @@ pub fn activate(root:&Path,confirmation:&str)->Result<()>{
     Ok(())
 }
 
+pub async fn check_current(root:&Path)->Result<()>{
+    let root=private_dir(root)?;
+    let path=root.join(CONTROL);
+    standalone(&path)?;
+    let mut db=connect(&path,true).await?;
+    validate(&mut db).await?;
+    db.close().await?;
+    standalone(&path)?;
+    Ok(())
+}
+
 fn private_dir(path:&Path)->Result<PathBuf>{
     let m=fs::symlink_metadata(path)?;
     if !m.is_dir()||m.uid()!=unsafe{libc::geteuid()}||m.permissions().mode()&0o077!=0{
