@@ -15,6 +15,7 @@ on:
       - 'deploy/select_candidate.py'
       - 'deploy/switch_relay_candidate.py'
       - 'deploy/upgrade_relay_candidate.py'
+      - 'deploy/relay_maintenance_lock.py'
       - 'deploy/relay_maintenance_journal.py'
       - 'tests/test_relay_maintenance_journal.py'
       - 'tests/test_switch_relay_candidate.py'
