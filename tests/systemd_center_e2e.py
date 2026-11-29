@@ -115,6 +115,37 @@ def main():
             finally:
                 run("systemctl","unmask",unit)
                 run("systemctl","daemon-reload")
+            # Install root-owned launcher and its local dependencies outside
+            # the source checkout; execute under the existing nonroot account.
+            import shutil
+            scripts=root/"scripts"
+            scripts.mkdir(mode=0o755)
+            for name in ("center_pair.py","switch_relay_candidate.py","candidate_stage_lock.py","stage_candidate.py","select_candidate.py"):
+                shutil.copyfile(ROOT/"deploy"/name,scripts/name)
+                (scripts/name).chmod(0o644)
+            original_unit=unit_path.read_text()
+            lines=original_unit.splitlines()
+            lines=[f"ExecStart=/usr/bin/python3 {scripts/'center_pair.py'} {store} {port}" if line.startswith("ExecStart=") else line for line in lines]
+            lines.insert(lines.index("ProtectSystem=strict")+1,"ReadWritePaths="+" ".join(map(str,dirs)))
+            unit_path.write_text("\n".join(lines)+"\n")
+            run("systemctl","daemon-reload")
+            run("systemctl","start",unit)
+            wait(ready)
+            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\\0")
+            assert str(dirs[1]).encode() in actual and str(dirs[0]).encode() not in actual
+            run("systemctl","stop",unit)
+            run("systemctl","mask",unit)
+            run("systemctl","daemon-reload")
+            try:
+                select_offline(store,pairs[1],pairs[0],unit,user,confirmation)
+            finally:
+                run("systemctl","unmask",unit)
+                run("systemctl","daemon-reload")
+            run("systemctl","start",unit)
+            wait(ready)
+            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\\0")
+            assert str(dirs[0]).encode() in actual and str(dirs[1]).encode() not in actual
+            run("systemctl","stop",unit)
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
                 private_state=True, immutable_to_service=True, crash_restart=True, manual_restart=True,

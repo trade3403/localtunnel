@@ -26,12 +26,13 @@ def sync_dir(path):
     try: os.fsync(fd)
     finally: os.close(fd)
 
-def read_pair(root, name):
+def read_pair(root, name, owner=None):
+    if owner is None: owner=os.geteuid()
     if not re.fullmatch(r"center-pair-[0-9a-f]{40}-[0-9a-f]{32}",name):
         raise ValueError("invalid pair name")
     path=root/name
     st=path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600 or not 0<st.st_size<=4096:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=owner or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o644 or not 0<st.st_size<=4096:
         raise ValueError("unsafe pair record")
     value=json.loads(path.read_text())
     if set(value)!={"commit","generation","state"} or pair_name(value["commit"],value["generation"])!=name:
@@ -57,7 +58,8 @@ def register(root, commit, generation, state):
     with stage_lock(root):
         verify(root,"center",commit)
         path=root/name
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+        os.fchmod(fd,0o644)
         with os.fdopen(fd,"w") as out:
             json.dump(dict(commit=commit,generation=generation,state=str(state)),out)
             out.flush()
@@ -130,3 +132,43 @@ def select_offline(root, expected, target, unit, user, confirmation):
         check_pair_database(root,new,user)
         offline_center(unit)
     return select_pair(root,expected,target,admission=admission)
+
+def launch_selected(root, port):
+    """Run as the dedicated non-root service account; never auto-migrate."""
+    if os.geteuid()==0 or not 1<=port<=65535:
+        raise ValueError("invalid service identity or port")
+    root=Path(root)
+    if not root.is_absolute() or root.resolve(strict=True)!=root:
+        raise ValueError("invalid version root")
+    for path in (root,*root.parents):
+        st=path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:
+            raise ValueError("unsafe version path")
+    pointer=root/"center-pair-current"
+    if os.path.lexists(root/"center-pair-pending") or not pointer.is_symlink() or pointer.lstat().st_uid!=0:
+        raise ValueError("invalid pair selection")
+    pair=read_pair(root,os.readlink(pointer),owner=0)
+    state=Path(pair["state"])
+    if state.stat().st_uid!=os.geteuid() or os.path.lexists(state/"recovery-pending"):
+        raise ValueError("state not admitted")
+    for path in state.parents:
+        st=path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:
+            raise ValueError("unsafe state ancestry")
+    version=root/("center-"+pair["commit"])
+    binary=version/"bin/localtunnel-server"
+    for path in (version,version/"bin"):
+        st=path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022:
+            raise ValueError("unsafe executable directory")
+    st=binary.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o755:
+        raise ValueError("unsafe executable")
+    subprocess.run([str(binary),"--check-db-version",str(state)],check=True,timeout=60,stdin=subprocess.DEVNULL)
+    os.execv(binary,[str(binary),str(state),str(port)])
+
+if __name__=="__main__":
+    import sys
+    if len(sys.argv)!=3:
+        raise SystemExit("usage: center_pair.py <version-root> <port>")
+    launch_selected(sys.argv[1],int(sys.argv[2]))
