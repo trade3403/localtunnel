@@ -133,13 +133,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Err("database recovery activation is Linux-only".into());
     }
     let backup_db = args.first().is_some_and(|a| a=="--backup-db");
-    let restore_db = args.first().is_some_and(|a| a=="--restore-db-verified" || a=="--restore-db");
+    let upgrade_db = args.first().is_some_and(|a| a=="--upgrade-db-snapshot");
+    let restore_db = upgrade_db || args.first().is_some_and(|a| a=="--restore-db-verified" || a=="--restore-db");
     if backup_db || restore_db {
-        if args.len()!=(if restore_db{4}else{3}){return Err("usage: --backup-db <data-dir> <new-backup-dir> | --restore-db <backup-dir> <new-data-dir> <trusted-sha256> | --restore-db-verified <backup-dir> <new-data-dir> <trusted-sha256>".into())}
+        if args.len()!=(if restore_db{4}else{3}){return Err("usage: --backup-db <data-dir> <new-backup-dir> | --restore-db <backup-dir> <new-data-dir> <trusted-sha256> | --restore-db-verified <backup-dir> <new-data-dir> <trusted-sha256> | --upgrade-db-snapshot <backup-dir> <new-data-dir> <trusted-sha256>".into())}
         #[cfg(target_os = "linux")]
         {
             let expected=if restore_db{Some(args[3].to_str().ok_or("invalid expected SHA-256")?)}else{None};
-            match backup::run(Path::new(&args[1]),Path::new(&args[2]),restore_db,expected).await {
+            match backup::run(Path::new(&args[1]),Path::new(&args[2]),restore_db,expected,upgrade_db).await {
                 Ok(digest)=>{if let Some(digest)=digest{println!("snapshot_sha256={digest}");}},
                 Err(error)=>{
                 // Trusted local maintenance CLI only: expose fixed admission

@@ -64,14 +64,17 @@ async fn connect(path:&Path,read_only:bool)->Result<SqliteConnection>{
         .filename(path).create_if_missing(false).read_only(read_only)
         .foreign_keys(true).busy_timeout(Duration::from_secs(3))).await?)
 }
-async fn validate(conn:&mut SqliteConnection)->Result<()>{
+async fn validate_version(conn:&mut SqliteConnection,allow_older:bool)->Result<()>{
     let integrity=sqlx::query_scalar::<_,String>("PRAGMA integrity_check(1)").fetch_all(&mut *conn).await?;
     if integrity.as_slice()!=["ok"]{return Err("database integrity check failed".into())}
     if sqlx::query("SELECT 1 FROM pragma_foreign_key_check LIMIT 1").fetch_optional(&mut *conn).await?.is_some(){
         return Err("database foreign keys invalid".into())
     }
     let rows=sqlx::query_as::<_,(i64,bool,Vec<u8>)>("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version").fetch_all(&mut *conn).await?;
-    if rows.len()!=crate::MIGRATOR.iter().count(){return Err("unsupported migration inventory".into())}
+    let count=crate::MIGRATOR.iter().count();
+    if rows.is_empty() || rows.len()>count || (!allow_older && rows.len()!=count){
+        return Err("unsupported migration inventory".into())
+    }
     for ((version,success,checksum),expected) in rows.iter().zip(crate::MIGRATOR.iter()){
         if !*success||*version!=expected.version||checksum.as_slice()!=expected.checksum.as_ref(){
             return Err("unsupported migration checksum".into())
@@ -80,7 +83,13 @@ async fn validate(conn:&mut SqliteConnection)->Result<()>{
     // Also compare actual table/index/trigger definitions with a migrated
     // empty database. Migration bookkeeping alone does not prove the schema.
     let mut reference=SqliteConnection::connect("sqlite::memory:").await?;
-    crate::MIGRATOR.run(&mut reference).await?;
+    // SQLx creates the canonical bookkeeping table. Apply exactly the
+    // authenticated prefix, not the untrusted database's SQL definitions.
+    let prefix=sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(crate::MIGRATOR.iter().take(rows.len()).cloned().collect()),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    prefix.run(&mut reference).await?;
     let sql="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name";
     let actual=sqlx::query_as::<_,(String,String,String,Option<String>)>(sql).fetch_all(&mut *conn).await?;
     let expected=sqlx::query_as::<_,(String,String,String,Option<String>)>(sql).fetch_all(&mut reference).await?;
@@ -88,6 +97,7 @@ async fn validate(conn:&mut SqliteConnection)->Result<()>{
     if actual!=expected{return Err("unexpected database schema".into())}
     Ok(())
 }
+async fn validate(conn:&mut SqliteConnection)->Result<()>{validate_version(conn,false).await}
 struct Staging(PathBuf);
 impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 fn publish(stage:&Path,dest:&Path)->Result<()>{
@@ -99,7 +109,8 @@ fn publish(stage:&Path,dest:&Path)->Result<()>{
     }
     Ok(())
 }
-pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>)->Result<Option<String>>{
+pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>,upgrade:bool)->Result<Option<String>>{
+    if upgrade && !restore{return Err("upgrade requires verified restore".into())}
     if restore && expected_digest.is_none(){return Err("trusted snapshot SHA-256 required".into())}
     if let Some(value)=expected_digest {
         if !restore || value.len()!=64 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -171,6 +182,10 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
     }
     standalone(&output)?;
     let mut copy=connect(&output,false).await?;
+    if upgrade{
+        validate_version(&mut copy,true).await?;
+        crate::MIGRATOR.run(&mut copy).await?;
+    }
     validate(&mut copy).await?;
     if restore{
         // Prevent stale tokens, DNS authorization and runtime commands from

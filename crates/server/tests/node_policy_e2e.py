@@ -88,6 +88,36 @@ try:
             db.execute("INSERT INTO relay_identity_audit(node_id,generation,event) VALUES (?,1,'issued')",(a,))
             db.execute("INSERT INTO relay_heartbeat VALUES (?,1,unixepoch(),1,99)",(a,))
         dbpath.chmod(0o600)
+        # A genuine historical schema fixture, independent of the live upgrade.
+        old=parent/"old-snapshot"
+        old.mkdir(mode=0o700)
+        snap=old/"snapshot.sqlite3"
+        snap.write_bytes(dbpath.read_bytes())
+        snap.chmod(0o600)
+        digest=hashlib.sha256(snap.read_bytes()).hexdigest()
+        upgraded=parent/"upgraded"
+        command(old,"--restore-db",upgraded,digest,ok=False)
+        assert not upgraded.exists()
+        command(old,"--upgrade-db-snapshot",upgraded,digest)
+        assert (upgraded/"recovery-pending").exists()
+        with sqlite3.connect(upgraded/"control.sqlite3") as db:
+            assert db.execute("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version").fetchall()==[(int(f.stem.split("_",1)[0]),1,hashlib.sha384(f.read_bytes()).digest()) for f in sorted(migrations.glob("*.sql"))]
+            assert db.execute("SELECT id,enabled FROM nodes ORDER BY id").fetchall()==[(a,0),(b,0)]
+            assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+        assert hashlib.sha256(snap.read_bytes()).hexdigest()==digest
+        bad=parent/"bad-snapshot"
+        bad.mkdir(mode=0o700)
+        badsnap=bad/"snapshot.sqlite3"
+        badsnap.write_bytes(snap.read_bytes())
+        badsnap.chmod(0o600)
+        with sqlite3.connect(badsnap) as db:
+            db.execute("UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=19")
+        bad_digest=hashlib.sha256(badsnap.read_bytes()).hexdigest()
+        failed=parent/"failed-upgrade"
+        command(bad,"--upgrade-db-snapshot",failed,bad_digest,ok=False)
+        assert not failed.exists() and hashlib.sha256(badsnap.read_bytes()).hexdigest()==bad_digest
+        assert not list(parent.glob(".snapshot-*"))
+        report["isolated_historical_upgrade_and_rejected_checksum"]=True
         p,base=launch(root)
         try:
             with sqlite3.connect(dbpath) as db:
@@ -216,4 +246,4 @@ try:
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==6 and all(report.values())
+assert len(report)==7 and all(report.values())
