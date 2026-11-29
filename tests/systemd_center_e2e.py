@@ -13,6 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
 from publish_candidate import publish
+from center_pair import register, select_offline
 
 def run(*args, **kw):
     return subprocess.check_output(args, text=True, timeout=30, **kw).strip()
@@ -29,7 +30,7 @@ def main():
     if os.geteuid() != 0 or Path("/proc/1/comm").read_text().strip() != "systemd":
         raise RuntimeError("requires root on disposable systemd VM")
     packages, sha, evidence = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    unit = "localtunnel-v10-ci.service"
+    unit = "localtunnel-center-ci.service"
     state = "localtunnel-v10-ci"
     user = "ltv10ci"
     unit_path = Path("/run/systemd/system") / unit
@@ -83,6 +84,37 @@ def main():
             wait(lambda: pid() not in (0, second) and ready())
             run("systemctl", "stop", unit)
             assert pid() == 0 and not ready()
+            # Real candidate executable and two separate state generations.
+            # Same binary version here: exercise state pairing, not a historical release.
+            generations=("1"*32,"2"*32)
+            dirs=[root/("state-"+g) for g in generations]
+            for directory in dirs:
+                directory.mkdir(mode=0o700)
+                os.chown(directory,uid,int(run("id","-g",user)))
+                run("runuser","-u",user,"--",str(binary),"--add-node",str(directory),"fixture")
+            pairs=[register(store,sha,g,p) for g,p in zip(generations,dirs)]
+            confirmation="old_center_and_all_data_planes_stopped_leases_expired_ports_clean"
+            # The existing runtime unit is in /run; persistent mask in /etc
+            # overrides it without deleting the fixture definition.
+            run("systemctl","mask",unit)
+            run("systemctl","daemon-reload")
+            try:
+                select_offline(store,None,pairs[0],unit,user,confirmation)
+                marker=dirs[1]/"recovery-pending"
+                marker.touch(mode=0o600)
+                try:
+                    select_offline(store,pairs[0],pairs[1],unit,user,confirmation)
+                except ValueError as exc:
+                    assert "activation" in str(exc)
+                else:
+                    raise AssertionError("pending recovery accepted")
+                assert os.readlink(store/"center-pair-current")==pairs[0]
+                marker.unlink()
+                select_offline(store,pairs[0],pairs[1],unit,user,confirmation)
+                assert os.readlink(store/"center-pair-current")==pairs[1]
+            finally:
+                run("systemctl","unmask",unit)
+                run("systemctl","daemon-reload")
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
                 private_state=True, immutable_to_service=True, crash_restart=True, manual_restart=True,
