@@ -110,6 +110,9 @@ fn publish(stage:&Path,dest:&Path)->Result<()>{
     Ok(())
 }
 pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>,upgrade:bool)->Result<Option<String>>{
+    run_with_migrator(source,dest,restore,expected_digest,upgrade,&crate::MIGRATOR).await
+}
+async fn run_with_migrator(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&str>,upgrade:bool,migrator:&sqlx::migrate::Migrator)->Result<Option<String>>{
     if upgrade && !restore{return Err("upgrade requires verified restore".into())}
     if restore && expected_digest.is_none(){return Err("trusted snapshot SHA-256 required".into())}
     if let Some(value)=expected_digest {
@@ -184,7 +187,7 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
     let mut copy=connect(&output,false).await?;
     if upgrade{
         validate_version(&mut copy,true).await?;
-        crate::MIGRATOR.run(&mut copy).await?;
+        migrator.run(&mut copy).await?;
     }
     validate(&mut copy).await?;
     if restore{
@@ -231,4 +234,56 @@ pub async fn run(source:&Path,dest:&Path,restore:bool,expected_digest:Option<&st
     // remove a published destination on an uncertain durability outcome.
     fs::File::open(&parent)?.sync_all()?;
     Ok(digest)
+}
+
+#[cfg(test)]
+mod migration_failure_tests {
+    use super::*;
+    use sqlx::migrate::{Migration,MigrationType,Migrator};
+    use std::borrow::Cow;
+
+    #[tokio::test]
+    async fn failed_sql_migration_never_publishes_and_can_retry() -> Result<()> {
+        let parent=std::env::temp_dir().join(format!("lt-upgrade-test-{}",hex::encode(crate::auth::random::<16>().map_err(|_|"random generation failed")?)));
+        fs::DirBuilder::new().mode(0o700).create(&parent)?;
+        let cleanup=Staging(parent.clone());
+        let source=parent.join("backup");
+        fs::DirBuilder::new().mode(0o700).create(&source)?;
+        let snapshot=source.join(SNAPSHOT);
+        let mut db=SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&snapshot).create_if_missing(true).foreign_keys(true)).await?;
+        let prefix=Migrator {
+            migrations:Cow::Owned(crate::MIGRATOR.iter().take(19).cloned().collect()),
+            ..Migrator::DEFAULT
+        };
+        prefix.run(&mut db).await?;
+        sqlx::query("INSERT INTO nodes(id,name) VALUES ('legacy-node','original')").execute(&mut db).await?;
+        db.close().await?;
+        fs::set_permissions(&snapshot,fs::Permissions::from_mode(0o600))?;
+        let original=fs::read(&snapshot)?;
+        let digest=hex::encode(Sha256::digest(&original));
+        // At least one genuine pending migration runs before the injected
+        // SQL fails. The preceding statement in the same migration succeeds
+        // on a real SQLite connection, then a UNIQUE violation aborts it.
+        let mut migrations:Vec<_>=crate::MIGRATOR.iter().take(20).cloned().collect();
+        migrations.push(Migration::new(21,Cow::Borrowed("test failure"),MigrationType::Simple,Cow::Borrowed("CREATE TABLE injected_failure(id INTEGER PRIMARY KEY); INSERT INTO injected_failure VALUES (1); INSERT INTO injected_failure VALUES (1);"),false));
+        let failing=Migrator {migrations:Cow::Owned(migrations),..Migrator::DEFAULT};
+        let dest=parent.join("recovered");
+        let error=run_with_migrator(&source,&dest,true,Some(&digest),true,&failing).await.unwrap_err();
+        let message=error.to_string();
+        assert!(message.contains("21") && message.contains("UNIQUE"),"unexpected migration failure: {message}");
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&snapshot)?,original);
+        assert_eq!(fs::read_dir(&parent)?.count(),1);
+        // Retry identical input and destination using the genuine migrator.
+        run(&source,&dest,true,Some(&digest),true).await?;
+        assert!(dest.join(PENDING).is_file());
+        let mut recovered=connect(&dest.join(CONTROL),true).await?;
+        validate(&mut recovered).await?;
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT name FROM nodes WHERE id='legacy-node'").fetch_one(&mut recovered).await?,"original");
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT enabled FROM nodes WHERE id='legacy-node'").fetch_one(&mut recovered).await?,0);
+        recovered.close().await?;
+        assert_eq!(fs::read(&snapshot)?,original);
+        drop(cleanup);
+        Ok(())
+    }
 }
