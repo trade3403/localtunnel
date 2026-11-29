@@ -2,13 +2,16 @@
 
 Trusted root operator must independently stop center and all data planes.
 One root-owned pointer selects a version AND its private state directory.
-This module is not yet wired to systemd; it never starts a service.
+The checked selector requires a masked inactive center; it never starts a service.
 """
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import pwd
+import subprocess
+from switch_relay_candidate import systemctl
 from candidate_stage_lock import stage_lock
 from stage_candidate import private_dir
 from select_candidate import verify
@@ -62,7 +65,7 @@ def register(root, commit, generation, state):
         sync_dir(root)
     return name
 
-def select_pair(root, expected, target):
+def select_pair(root, expected, target, *, admission):
     root=Path(os.path.abspath(root))
     private_dir(root)
     with stage_lock(root):
@@ -81,7 +84,49 @@ def select_pair(root, expected, target):
         verify(root,"center",new["commit"])
         if expected is not None and old["state"]==new["state"]:
             raise ValueError("transition requires separate state")
+        admission(old if expected is not None else None,new)
         pending.symlink_to(target)
         os.replace(pending,current)
         sync_dir(root)
         return new
+
+def offline_center(unit):
+    if os.geteuid()!=0 or not re.fullmatch(r"localtunnel-center(?:-[a-z0-9]+)?\.service",unit):
+        raise ValueError("invalid center maintenance context")
+    for prop,wanted in (("LoadState","masked"),("ActiveState","inactive"),("MainPID","0"),("ControlPID","0")):
+        if systemctl("show","-p",prop,"--value",unit)!=wanted:
+            raise ValueError("center not offline: "+prop)
+    group=systemctl("show","-p","ControlGroup","--value",unit)
+    if group:
+        if not group.startswith("/system.slice/") or ".." in group.split("/"):
+            raise ValueError("unexpected center cgroup")
+        path=Path("/sys/fs/cgroup")/group.lstrip("/")
+        if path.exists():
+            events=dict(line.split() for line in (path/"cgroup.events").read_text().splitlines())
+            if events.get("populated")!="0":
+                raise ValueError("center cgroup not empty")
+
+def check_pair_database(root, pair, user):
+    account=pwd.getpwnam(user)
+    if account.pw_uid==0:
+        raise ValueError("nonroot service user required")
+    state=Path(pair["state"])
+    if state.stat().st_uid!=account.pw_uid:
+        raise ValueError("state owner mismatch")
+    binary=verify(root,"center",pair["commit"])/"bin/localtunnel-server"
+    subprocess.run(["/usr/sbin/runuser","-u",user,"--",str(binary),"--check-db-version",str(state)],
+                   check=True,timeout=60,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    if os.path.lexists(state/"recovery-pending"):
+        raise ValueError("recovery activation required")
+
+def select_offline(root, expected, target, unit, user, confirmation):
+    if confirmation!="old_center_and_all_data_planes_stopped_leases_expired_ports_clean":
+        raise ValueError("explicit offline confirmation required")
+    root=Path(os.path.abspath(root))
+    def admission(old,new):
+        offline_center(unit)
+        if old is not None:
+            check_pair_database(root,old,user)
+        check_pair_database(root,new,user)
+        offline_center(unit)
+    return select_pair(root,expected,target,admission=admission)
