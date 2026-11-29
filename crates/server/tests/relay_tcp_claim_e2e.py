@@ -110,9 +110,13 @@ try:
                 assert db.execute("SELECT count(*) FROM relay_tcp_intents WHERE claimed_at IS NOT NULL").fetchone()==(1,)
                 assert db.execute("SELECT count(*) FROM management_audit WHERE event='tcp.claimed'").fetchone()==(1,)
             backup=Path(tmp)/"backup";restored=Path(tmp)/"restored"
-            assert subprocess.run([exe,"--backup-db",str(root),str(backup)],capture_output=True,timeout=40).returncode==0
+            snapshot=subprocess.run([exe,"--backup-db",str(root),str(backup)],capture_output=True,text=True,timeout=40)
+            assert snapshot.returncode==0
+            digest=next(line.split("=",1)[1] for line in snapshot.stdout.splitlines() if line.startswith("snapshot_sha256="))
         finally:stop(p)
-        assert subprocess.run([exe,"--restore-db",str(backup),str(restored)],capture_output=True,timeout=40).returncode==0
+        assert subprocess.run([exe,"--restore-db",str(backup),str(restored),digest],capture_output=True,timeout=40).returncode==0
+        assert (restored/"recovery-pending").exists()
+        assert subprocess.run([exe,"--activate-restored-db",str(restored),"old_center_and_all_data_planes_stopped_leases_expired_ports_clean"],capture_output=True,timeout=40).returncode==0
         p,base=launch(restored)
         try:
             claim(q,401);claim(payload(third,31000),401,tokens[1])
