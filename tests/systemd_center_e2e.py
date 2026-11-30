@@ -13,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
 from publish_candidate import publish
-from center_pair import register, select_offline
+from center_pair import register, select_offline, upgrade_center
 
 def run(*args, **kw):
     return subprocess.check_output(args, text=True, timeout=30, **kw).strip()
@@ -145,6 +145,31 @@ def main():
             wait(ready)
             actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\x00")
             assert str(dirs[0]).encode() in actual and str(dirs[1]).encode() not in actual
+            # Force real systemd startup failure only for the target pair.
+            fail_hook=scripts/"reject-target.py"
+            fail_hook.write_text("import os, sys\n"
+                + "sys.exit(int(os.readlink("+repr(str(store/"center-pair-current"))+")=="+repr(pairs[1])+"))\n")
+            fail_hook.chmod(0o644)
+            with unit_path.open("a") as out:
+                # Append in an explicit Service section (template ends in Install).
+                out.write(f"\n[Service]\nExecStartPre=/usr/bin/python3 {fail_hook}\n")
+            run("systemctl","daemon-reload")
+            def pair_healthy(name):
+                directory=dirs[pairs.index(name)]
+                def matches():
+                    try:
+                        actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(bytes([0]))
+                        return str(directory).encode() in actual and ready()
+                    except OSError:
+                        return False
+                try:
+                    wait(matches)
+                    return True
+                except AssertionError:
+                    return False
+            assert upgrade_center(store,pairs[0],pairs[1],unit,user,confirmation,pair_healthy) is False
+            assert os.readlink(store/"center-pair-current")==pairs[0]
+            assert pair_healthy(pairs[0])
             run("systemctl","stop",unit)
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
