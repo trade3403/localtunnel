@@ -65,9 +65,10 @@ def begin(root,old,new,unit,user):
     return record
 
 def advance(root,record,phase):
-    allowed={"prepared":("stopping",), "stopping":("switching",), "switching":("starting",),
-             "starting":("committed","rolling_back"), "rolling_back":("restoring",),
-             "restoring":("rolled_back",)}
+    allowed={"prepared":("stopping","rolling_back"), "stopping":("switching","rolling_back"),
+             "switching":("starting","rolling_back"),
+             "starting":("committed","rolling_back"), "rolling_back":("restoring","rolling_back"),
+             "restoring":("rolled_back","rolling_back")}
     if read(root)!=record or phase not in allowed.get(record["phase"],()):
         raise ValueError("invalid maintenance phase transition")
     updated=dict(record,phase=phase)
