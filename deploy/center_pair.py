@@ -108,6 +108,37 @@ def offline_center(unit):
             if events.get("populated")!="0":
                 raise ValueError("center cgroup not empty")
 
+# Only the independently built, pinned historical development baseline
+# lacks the dedicated read-only version-check command.
+HISTORICAL_CENTER="5cb049edbb5fad5f8d223e18c3c4840e91c9e871"
+
+def database_preflight(binary, state, commit, user=None):
+    import tempfile
+    prefix=[] if user is None else ["/usr/sbin/runuser","-u",user,"--"]
+    def invoke(*args):
+        subprocess.run(prefix+[str(binary),*map(str,args)],check=True,timeout=60,
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    if commit!=HISTORICAL_CENTER:
+        invoke("--check-db-version",state)
+        return
+    # The historical backup validates the exact migration ledger, schema,
+    # integrity and foreign keys against its own embedded migrations.
+    # Require an offline standalone source, never invoke normal startup.
+    for suffix in ("-wal","-shm","-journal"):
+        if os.path.lexists(state/("control.sqlite3"+suffix)):
+            raise ValueError("historical database has sidecars")
+    if os.path.lexists(state/"recovery-pending"):
+        raise ValueError("recovery activation required")
+    with tempfile.TemporaryDirectory(prefix="lt-historical-check-") as tmp:
+        directory=Path(tmp)
+        if user is not None:
+            account=pwd.getpwnam(user)
+            os.chown(directory,account.pw_uid,account.pw_gid)
+        invoke("--backup-db",state,directory/"checked")
+        result=directory/"checked"/"snapshot.sqlite3"
+        if not result.is_file() or result.is_symlink():
+            raise ValueError("missing historical validation snapshot")
+
 def check_pair_database(root, pair, user):
     account=pwd.getpwnam(user)
     if account.pw_uid==0:
@@ -116,8 +147,7 @@ def check_pair_database(root, pair, user):
     if state.stat().st_uid!=account.pw_uid:
         raise ValueError("state owner mismatch")
     binary=verify(root,"center",pair["commit"])/"bin/localtunnel-server"
-    subprocess.run(["/usr/sbin/runuser","-u",user,"--",str(binary),"--check-db-version",str(state)],
-                   check=True,timeout=60,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    database_preflight(binary,state,pair["commit"],user)
     if os.path.lexists(state/"recovery-pending"):
         raise ValueError("recovery activation required")
 
@@ -164,7 +194,7 @@ def launch_selected(root, port):
     st=binary.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o755:
         raise ValueError("unsafe executable")
-    subprocess.run([str(binary),"--check-db-version",str(state)],check=True,timeout=60,stdin=subprocess.DEVNULL)
+    database_preflight(binary,state,pair["commit"])
     os.execv(binary,[str(binary),str(state),str(port)])
 
 
