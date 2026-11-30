@@ -16,6 +16,8 @@ on:
       - 'deploy/select_candidate.py'
       - 'deploy/center_pair.py'
       - 'tests/test_center_pair.py'
+      - 'tests/historical_center_upgrade.py'
+      - 'deploy/center_maintenance_journal.py'
       - 'deploy/switch_relay_candidate.py'
       - 'deploy/upgrade_relay_candidate.py'
       - 'deploy/relay_maintenance_lock.py'
@@ -81,6 +83,8 @@ jobs:
               historical_binary_sha256=a,current_binary_sha256=b,
               distinct_binaries=True,locked_independent_build=True),indent=2))
           PY
+      - name: Real historical center snapshot upgrade
+        run: python3 tests/historical_center_upgrade.py "$RUNNER_TEMP/localtunnel-historical-target/release/localtunnel-server" crates/server/target/release/localtunnel-server management-evidence/historical-upgrade.json
       - name: Real management HTTP and SQLite lifecycle
         run: python3 crates/server/tests/http_e2e.py crates/server/target/release/localtunnel-server management-evidence/http.json
       - name: Real consistent SQLite snapshot and isolated recovery
