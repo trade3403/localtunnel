@@ -167,6 +167,54 @@ def launch_selected(root, port):
     subprocess.run([str(binary),"--check-db-version",str(state)],check=True,timeout=60,stdin=subprocess.DEVNULL)
     os.execv(binary,[str(binary),str(state),str(port)])
 
+
+def upgrade_center(root, old, new, unit, user, confirmation, healthy):
+    """Development-only synchronous maintenance; no crash recovery yet.
+
+    Trusted operator must keep ingress and all external data planes isolated
+    throughout, including rollback, and serialize other installation commands.
+    healthy(pair_name) must confirm the actual service identity and readiness.
+    """
+    from relay_maintenance_lock import maintenance_lock
+    from upgrade_relay_candidate import stop_mask, start
+    if (os.geteuid()!=0 or
+            not re.fullmatch(r"localtunnel-center(?:-[a-z0-9]+)?\.service",unit) or
+            confirmation!="old_center_and_all_data_planes_stopped_leases_expired_ports_clean"):
+        raise ValueError("invalid center maintenance context")
+    root=Path(os.path.abspath(root))
+    private_dir(root)
+    with maintenance_lock(root):
+        current=root/"center-pair-current"
+        if old==new or not current.is_symlink() or current.lstat().st_uid!=0 or os.readlink(current)!=old:
+            raise ValueError("unexpected current pair")
+        for name in (old,new):
+            pair=read_pair(root,name)
+            verify(root,"center",pair["commit"])
+        if systemctl("show","-p","ActiveState","--value",unit)!="active" or not healthy(old):
+            raise ValueError("expected healthy old service")
+        stop_mask(unit)
+        offline_center(unit)
+        # Selection errors leave the service stopped; do not guess pointer state.
+        select_offline(root,old,new,unit,user,confirmation)
+        try:
+            start(unit)
+            if not healthy(new):
+                raise RuntimeError("new center unhealthy")
+            return True
+        except Exception:
+            stop_mask(unit)
+            offline_center(unit)
+            select_offline(root,new,old,unit,user,confirmation)
+            try:
+                start(unit)
+                if not healthy(old):
+                    raise RuntimeError("rollback center unhealthy")
+            except Exception:
+                stop_mask(unit)
+                offline_center(unit)
+                raise
+            return False
+
 if __name__=="__main__":
     import sys
     if len(sys.argv)!=3:
