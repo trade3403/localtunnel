@@ -88,6 +88,67 @@ try:
             db.execute("INSERT INTO relay_identity_audit(node_id,generation,event) VALUES (?,1,'issued')",(a,))
             db.execute("INSERT INTO relay_heartbeat VALUES (?,1,unixepoch(),1,99)",(a,))
         dbpath.chmod(0o600)
+        # A genuine historical schema fixture, independent of the live upgrade.
+        old=parent/"old-snapshot"
+        old.mkdir(mode=0o700)
+        snap=old/"snapshot.sqlite3"
+        snap.write_bytes(dbpath.read_bytes())
+        snap.chmod(0o600)
+        digest=hashlib.sha256(snap.read_bytes()).hexdigest()
+        upgraded=parent/"upgraded"
+        command(old,"--restore-db",upgraded,digest,ok=False)
+        assert not upgraded.exists()
+        command(old,"--upgrade-db-snapshot",upgraded,digest)
+        assert (upgraded/"recovery-pending").exists()
+        with sqlite3.connect(upgraded/"control.sqlite3") as db:
+            assert db.execute("SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version").fetchall()==[(int(f.stem.split("_",1)[0]),1,hashlib.sha384(f.read_bytes()).digest()) for f in sorted(migrations.glob("*.sql"))]
+            assert db.execute("SELECT id,enabled FROM nodes ORDER BY id").fetchall()==[(a,0),(b,0)]
+            assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+        assert hashlib.sha256(snap.read_bytes()).hexdigest()==digest
+        bad=parent/"bad-snapshot"
+        bad.mkdir(mode=0o700)
+        badsnap=bad/"snapshot.sqlite3"
+        badsnap.write_bytes(snap.read_bytes())
+        badsnap.chmod(0o600)
+        with sqlite3.connect(badsnap) as db:
+            db.execute("UPDATE _sqlx_migrations SET checksum=zeroblob(48) WHERE version=19")
+        bad_digest=hashlib.sha256(badsnap.read_bytes()).hexdigest()
+        failed=parent/"failed-upgrade"
+        command(bad,"--upgrade-db-snapshot",failed,bad_digest,ok=False)
+        assert not failed.exists() and hashlib.sha256(badsnap.read_bytes()).hexdigest()==bad_digest
+        assert not list(parent.glob(".snapshot-*"))
+        report["isolated_historical_upgrade_and_rejected_checksum"]=True
+        # Maintenance preflight must not create or migrate a database.
+        historical_bytes=dbpath.read_bytes()
+        command(root,"--check-db-version",ok=False)
+        assert dbpath.read_bytes()==historical_bytes
+        empty=parent/"missing-db"
+        empty.mkdir(mode=0o700)
+        command(empty,"--check-db-version",ok=False)
+        assert not list(empty.iterdir())
+        current=upgraded/"control.sqlite3"
+        current_bytes=current.read_bytes()
+        assert command(upgraded,"--check-db-version")=="database schema matches executable"
+        assert current.read_bytes()==current_bytes
+        assert (upgraded/"recovery-pending").exists()
+        # Even valid SQLite files with future or tampered migration records
+        # cannot pass the executable-specific offline admission check.
+        future=parent/"future-db"
+        future.mkdir(mode=0o700)
+        future_db=future/"control.sqlite3"
+        future_db.write_bytes(current_bytes)
+        future_db.chmod(0o600)
+        with sqlite3.connect(future_db) as db:
+            db.execute("UPDATE _sqlx_migrations SET version=9999 WHERE version=(SELECT max(version) FROM _sqlx_migrations)")
+        before=future_db.read_bytes()
+        command(future,"--check-db-version",ok=False)
+        assert future_db.read_bytes()==before
+        sidecar=upgraded/"control.sqlite3-wal"
+        sidecar.touch(mode=0o600)
+        command(upgraded,"--check-db-version",ok=False)
+        sidecar.unlink()
+        assert current.read_bytes()==current_bytes
+        report["offline_exact_executable_schema_preflight"]=True
         p,base=launch(root)
         try:
             with sqlite3.connect(dbpath) as db:
@@ -191,21 +252,29 @@ try:
             assert subprocess.run([exe,"--backup-db",str(root),str(backup)],capture_output=True,timeout=40).returncode==0
         finally:
             stop(p)
-        assert subprocess.run([exe,"--restore-db",str(backup),str(restored)],capture_output=True,timeout=40).returncode==0
+        digest=hashlib.sha256((backup/"snapshot.sqlite3").read_bytes()).hexdigest()
+        assert subprocess.run([exe,"--restore-db",str(backup),str(restored),digest],capture_output=True,timeout=40).returncode==0
+        assert subprocess.run([exe,"--activate-restored-db",str(restored),"old_center_and_all_data_planes_stopped_leases_expired_ports_clean"],capture_output=True,timeout=40).returncode==0
         p,base=launch(restored)
         try:
             call(base,policy,401,fresh)
             h=health(restored,a)
-            assert h["health"]=="revoked" and h["candidate_capacity"]==0 and h["approved_capacity"]==7 and h["region"]=="us-east" and h["policy_revision"]==6
+            assert h["health"]=="disabled" and h["candidate_capacity"]==0 and h["approved_capacity"]==7 and h["region"]=="us-east" and h["policy_revision"]==6
             with sqlite3.connect(restored/"control.sqlite3") as db:
                 assert db.execute("SELECT count(*) FROM relay_heartbeat").fetchone()==(0,)
                 assert db.execute("SELECT generation,event FROM relay_identity_audit WHERE node_id=? ORDER BY seq DESC LIMIT 1",(a,)).fetchone()==(7,"revoked")
                 assert db.execute("SELECT count(*) FROM node_policy_audit").fetchone()==(5,)
                 assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
+            with sqlite3.connect(restored/"control.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM nodes WHERE enabled=1").fetchone()==(0,)
+            command(restored,"--set-node-enabled",a,"true")
+            assert health(restored,a)["health"]=="revoked"
+            call(base,policy,401,fresh)
             report["real_node_policy_restore_revokes_snapshot_credentials"]=True
+            report["restored_nodes_require_explicit_readmission"]=True
         finally:
             stop(p)
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
-assert len(report)==5 and all(report.values())
+assert len(report)==8 and all(report.values())

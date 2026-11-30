@@ -1,0 +1,23 @@
+# Development example only: provision root-owned immutable executable tree separately.
+[Unit]
+Description=LocalTunnel center development candidate
+After=network.target
+
+[Service]
+Type=simple
+User=localtunnel-center
+Group=localtunnel-center
+StateDirectory=localtunnel-center
+StateDirectoryMode=0700
+ExecStart=/opt/localtunnel/center-current/bin/localtunnel-server /var/lib/localtunnel-center 8080
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -169,9 +169,13 @@ try:
                 assert db.execute("PRAGMA foreign_key_check").fetchall()==[]
             report["real_grant_policy_generation_expiry_and_no_release"]=True
             backup=Path(tmp)/"backup";restored=Path(tmp)/"restored"
-            assert subprocess.run([exe,"--backup-db",str(root),str(backup)],capture_output=True,timeout=40).returncode==0
+            snapshot=subprocess.run([exe,"--backup-db",str(root),str(backup)],capture_output=True,text=True,timeout=40)
+            assert snapshot.returncode==0
+            digest=next(line.split("=",1)[1] for line in snapshot.stdout.splitlines() if line.startswith("snapshot_sha256="))
         finally:stop(p)
-        assert subprocess.run([exe,"--restore-db",str(backup),str(restored)],capture_output=True,timeout=40).returncode==0
+        assert subprocess.run([exe,"--restore-db",str(backup),str(restored),digest],capture_output=True,timeout=40).returncode==0
+        assert (restored/"recovery-pending").exists()
+        assert subprocess.run([exe,"--activate-restored-db",str(restored),"old_center_and_all_data_planes_stopped_leases_expired_ports_clean"],capture_output=True,timeout=40).returncode==0
         p,base=launch(restored)
         try:
             fresh=login(base,"owner")

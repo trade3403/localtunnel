@@ -8,6 +8,28 @@ on:
       - 'apps/admin/**'
       - 'tests/verify_v04_evidence.py'
       - 'docs/v0.9.md'
+      - 'docs/v1.0.md'
+      - 'tests/release_candidate.py'
+      - 'tests/delivery_index.py'
+      - 'deploy/stage_candidate.py'
+      - 'deploy/candidate_stage_lock.py'
+      - 'deploy/select_candidate.py'
+      - 'deploy/center_pair.py'
+      - 'tests/test_center_pair.py'
+      - 'tests/historical_center_upgrade.py'
+      - 'deploy/center_maintenance_journal.py'
+      - 'deploy/switch_relay_candidate.py'
+      - 'deploy/upgrade_relay_candidate.py'
+      - 'deploy/relay_maintenance_lock.py'
+      - 'deploy/relay_maintenance_journal.py'
+      - 'tests/test_relay_maintenance_journal.py'
+      - 'tests/test_switch_relay_candidate.py'
+      - 'deploy/publish_candidate.py'
+      - 'tests/systemd_center_e2e.py'
+      - 'tests/systemd_relay_e2e.py'
+      - 'deploy/systemd/**'
+      - 'tests/test_select_candidate.py'
+      - 'tests/test_stage_candidate.py'
       - 'deploy/relay-control-nginx.conf.example'
       - '.github/workflows/v04-management.yml'
   workflow_dispatch:
@@ -19,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Full multi-node TLS/Noise suite includes real lease expiry waits.
     # Keep the complete browser and evidence gates within a bounded job.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -32,6 +54,37 @@ jobs:
           rustc --version
           cargo test --locked
           cargo build --release --locked
+      - name: Independently build pinned historical V0.9 center
+        env:
+          HISTORICAL_SHA: 5cb049edbb5fad5f8d223e18c3c4840e91c9e871
+        run: |
+          set -euo pipefail
+          historical="$RUNNER_TEMP/localtunnel-historical"
+          git fetch --no-tags --depth=1 origin "$HISTORICAL_SHA"
+          git worktree add --detach "$historical" "$HISTORICAL_SHA"
+          test "$(git -C "$historical" rev-parse HEAD)" = "$HISTORICAL_SHA"
+          test "$HISTORICAL_SHA" != "$(git rev-parse HEAD)"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/localtunnel-historical-target" cargo build --release --locked --manifest-path "$historical/crates/server/Cargo.toml" --bin localtunnel-server
+          old="$RUNNER_TEMP/localtunnel-historical-target/release/localtunnel-server"
+          new="$PWD/crates/server/target/release/localtunnel-server"
+          test -x "$old"
+          test -x "$new"
+          ! cmp -s "$old" "$new" || exit 1
+          mkdir -p management-evidence
+          python3 - "$old" "$new" "$HISTORICAL_SHA" "$GITHUB_SHA" <<'PY'
+          import hashlib, json, pathlib, sys
+          old,new,old_sha,new_sha=sys.argv[1:]
+          def digest(path):
+              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+          a,b=digest(old),digest(new)
+          assert a != b and old_sha != new_sha
+          pathlib.Path("management-evidence/historical-build.json").write_text(json.dumps(dict(
+              historical_commit=old_sha,current_commit=new_sha,
+              historical_binary_sha256=a,current_binary_sha256=b,
+              distinct_binaries=True,locked_independent_build=True),indent=2))
+          PY
+      - name: Real historical center snapshot upgrade
+        run: python3 tests/historical_center_upgrade.py "$RUNNER_TEMP/localtunnel-historical-target/release/localtunnel-server" crates/server/target/release/localtunnel-server management-evidence/historical-upgrade.json
       - name: Real management HTTP and SQLite lifecycle
         run: python3 crates/server/tests/http_e2e.py crates/server/target/release/localtunnel-server management-evidence/http.json
       - name: Real consistent SQLite snapshot and isolated recovery
@@ -105,6 +158,27 @@ jobs:
         run: npm run test:e2e -- ../../crates/server/target/release/localtunnel-server ../../management-evidence/admin-browser.json
       - name: Require complete V0.4 and V0.5 management evidence
         run: python3 tests/verify_v04_evidence.py management-v09 management-evidence
+      - name: Build and verify unsigned Linux release candidate packages
+        run: |
+          python3 tests/delivery_index.py test
+          python3 tests/release_candidate.py "$GITHUB_SHA" release-candidate
+          python3 tests/delivery_index.py fragment release-candidate linux-x86_64 "$GITHUB_SHA"
+          python3 tests/test_stage_candidate.py
+          python3 tests/test_select_candidate.py
+          python3 tests/test_center_pair.py
+          sudo python3 tests/test_switch_relay_candidate.py
+          python3 tests/test_relay_maintenance_journal.py
+          python3 tests/test_stage_candidate.py release-candidate "$GITHUB_SHA"
+      - name: Real systemd center lifecycle from verified candidate
+        run: sudo python3 tests/systemd_center_e2e.py release-candidate "$GITHUB_SHA" management-evidence/systemd-center.json "$RUNNER_TEMP/localtunnel-historical-target/release/localtunnel-server"
+      - name: Real systemd relay TLS lifecycle from verified candidate
+        run: sudo python3 tests/systemd_relay_e2e.py release-candidate "$GITHUB_SHA" management-evidence/systemd-relay.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v10-linux-x86_64-unsigned-candidate
+          path: release-candidate/
+          retention-days: 7
+          if-no-files-found: error
       - name: Collect admin dependency lock and build
         if: always()
         run: |

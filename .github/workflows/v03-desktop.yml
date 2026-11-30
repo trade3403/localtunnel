@@ -55,6 +55,20 @@ jobs:
       - name: Build Windows NSIS preview installer
         working-directory: apps/desktop
         run: npm run tauri -- build --bundles nsis -- --locked
+      - name: Build and verify unsigned Windows release candidate
+        run: |
+          python tests/windows_candidate.py test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*.exe)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer" }
+          $sha = (git rev-parse HEAD).Trim()
+          $digest = (Get-FileHash -LiteralPath $installers[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          python tests/windows_candidate.py $installers[0].FullName windows-candidate $sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/windows_candidate.py verify windows-candidate $sha $digest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LOCALTUNNEL_CANDIDATE_SHA=$sha" >> $env:GITHUB_ENV
+          "LOCALTUNNEL_CANDIDATE_DIGEST=$digest" >> $env:GITHUB_ENV
       - name: Real Windows SCM service lifecycle
         run: |
           New-Item -ItemType Directory -Force desktop-evidence | Out-Null
@@ -74,9 +88,9 @@ jobs:
       - name: Silent installer, real installed GUI E2E and native window smoke
         run: |
           New-Item -ItemType Directory -Force desktop-evidence | Out-Null
-          $installers = @(Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*.exe)
-          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer" }
-          & apps/desktop/scripts/installer_smoke.ps1 -Installer $installers[0].FullName -Evidence (Join-Path (Get-Location) "desktop-evidence/installer-smoke.json")
+          python tests/windows_candidate.py verify windows-candidate $env:LOCALTUNNEL_CANDIDATE_SHA $env:LOCALTUNNEL_CANDIDATE_DIGEST
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & apps/desktop/scripts/installer_smoke.ps1 -Installer (Resolve-Path windows-candidate/localtunnel-desktop-windows-x86_64.exe).Path -Evidence (Join-Path (Get-Location) "desktop-evidence/installer-smoke.json")
       - name: Require complete V0.4 desktop evidence
         run: |
           python tests/verify_v04_evidence.py desktop desktop-evidence
@@ -90,11 +104,19 @@ jobs:
           if (Test-Path test-results/engine.json) { Copy-Item test-results/engine.json desktop-evidence/ }
           "commit=$env:GITHUB_SHA" | Set-Content desktop-evidence/build.txt
           Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*.exe -ErrorAction SilentlyContinue | Get-FileHash -Algorithm SHA256 | Format-List | Out-File -Append desktop-evidence/build.txt
+      - name: Verify tested candidate before upload
+        run: python tests/windows_candidate.py verify windows-candidate $env:LOCALTUNNEL_CANDIDATE_SHA $env:LOCALTUNNEL_CANDIDATE_DIGEST
+      - name: Generate Windows delivery fragment
+        run: |
+          python tests/delivery_index.py test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/delivery_index.py fragment windows-candidate windows-x86_64 $env:LOCALTUNNEL_CANDIDATE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload preview installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: localtunnel-v03-windows-preview
-          path: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+          path: windows-candidate/
           if-no-files-found: error
           retention-days: 7
       - name: Upload build evidence

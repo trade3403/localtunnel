@@ -248,6 +248,9 @@ REQUIRED["management-v05"] = {
         "corrupt_schema_symlink_and_existing_destination_refused",
         "restored_runtime_and_domain_authority_cleared",
         "snapshot_size_and_sidecar_admission_recovery",
+        "trusted_snapshot_digest_and_valid_tamper_rejection",
+        "verified_recovery_requires_offline_activation",
+        "all_restore_paths_require_digest_and_activation",
     ],
     "load.json": [
         "real_sustained_mixed_management_workload",
@@ -377,6 +380,9 @@ REQUIRED["management-v09"] = {
         "real_operator_policy_revision_audit_and_isolation",
         "real_node_health_capacity_and_generation",
         "real_node_policy_restore_revokes_snapshot_credentials",
+        "isolated_historical_upgrade_and_rejected_checksum",
+        "offline_exact_executable_schema_preflight",
+        "restored_nodes_require_explicit_readmission",
         "real_owner_node_overview_health_and_cursor",
     ],
     "relay-tls.json": [

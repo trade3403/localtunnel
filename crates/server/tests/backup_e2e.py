@@ -111,7 +111,10 @@ try:
                 assert Path(str(dbpath)+"-wal").stat().st_size>0
                 db.execute("UPDATE devices SET name='uncommitted name' WHERE id=?",(did,))
                 # A read-only snapshot may coexist with a WAL writer.
-                assert command("--backup-db",live,backup).returncode==0
+                result=command("--backup-db",live,backup)
+                assert result.returncode==0
+                digest_line=next(line for line in result.stdout.decode().splitlines() if line.startswith("snapshot_sha256="))
+                trusted=digest_line.split("=",1)[1]
                 db.rollback()
             snap=backup/"snapshot.sqlite3"
             assert backup.stat().st_mode&0o777==0o700 and snap.stat().st_mode&0o777==0o600
@@ -124,6 +127,7 @@ try:
                 assert db.execute("SELECT request_id,state FROM runtime_requests WHERE mapping_id=?",(http["id"],)).fetchone()==(queued["request_id"],"queued")
                 assert db.execute("SELECT verified_at,verification_token FROM domains WHERE id=?",(domain["id"],)).fetchone()==(verified["verified_at"],domain["txt_value"].split("=",1)[1])
             before=hashlib.sha256(snap.read_bytes()).digest()
+            assert trusted==before.hex()
             assert command("--backup-db",live,backup).returncode!=0
             assert hashlib.sha256(snap.read_bytes()).digest()==before
             assert call(base,"auth/me",token=admin)["username"]=="operator"
@@ -133,7 +137,18 @@ try:
             call(base,"auth/logout","POST",admin,status=204)
         finally:
             stop(proc)
-        assert command("--restore-db",backup,restored).returncode==0
+        assert command("--restore-db-verified",backup,restored,trusted).returncode==0
+        assert sorted(p.name for p in restored.iterdir())==["control.sqlite3","recovery-pending"]
+        marker=restored/"recovery-pending"
+        assert marker.stat().st_mode&0o777==0o600
+        assert command(restored,"0").returncode!=0
+        assert command("--add-node",restored,"blocked").returncode!=0
+        assert command("--activate-restored-db",restored,"incorrect").returncode!=0
+        assert marker.exists()
+        assert command("--activate-restored-db",restored,"old_center_and_all_data_planes_stopped_leases_expired_ports_clean").returncode==0
+        assert not marker.exists()
+        assert command("--activate-restored-db",restored,"old_center_and_all_data_planes_stopped_leases_expired_ports_clean").returncode!=0
+        report["verified_recovery_requires_offline_activation"]=True
         assert hashlib.sha256(snap.read_bytes()).digest()==before
         recovered=restored/"control.sqlite3"
         assert recovered.stat().st_mode&0o777==0o600
@@ -151,6 +166,8 @@ try:
             call(base,"devices/"+did+"/identity",token=device["device_token"],status=401)
             enroll(base,pending,401)
             fresh=login(base)
+            with closing(sqlite3.connect(recovered)) as db:
+                assert db.execute("SELECT count(*) FROM nodes WHERE enabled=1").fetchone()==(0,)
             assert call(base,"mappings/"+mid,token=fresh)==mapping
             assert call(base,"devices",token=fresh)[0]["enabled"] is False
             fresh_device=enroll(base,issue(base,fresh))
@@ -172,25 +189,27 @@ try:
             report["real_restored_login_mapping_and_stale_credentials_rejected"]=True
         finally:
             stop(proc)
-        assert command("--restore-db",backup,restored).returncode!=0
-        assert command("--restore-db",backup,live).returncode!=0
+        assert command("--restore-db",backup,root/"unverified").returncode!=0
+        assert not (root/"unverified").exists()
+        assert command("--restore-db",backup,restored,trusted).returncode!=0
+        assert command("--restore-db",backup,live,trusted).returncode!=0
         empty=root/"empty"
         empty.mkdir(mode=0o700)
-        assert command("--restore-db",backup,empty).returncode!=0 and not list(empty.iterdir())
+        assert command("--restore-db",backup,empty,trusted).returncode!=0 and not list(empty.iterdir())
         bad=root/"bad"
         bad.mkdir(mode=0o700)
         badsnap=bad/"snapshot.sqlite3"
         badsnap.write_bytes(b"corrupt")
         badsnap.chmod(0o600)
         missing=root/"missing"
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         badsnap.write_bytes(snap.read_bytes())
         with sqlite3.connect(badsnap) as db:
             db.execute("CREATE TABLE unexpected(x)")
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         badsnap.unlink()
         badsnap.symlink_to(snap)
-        assert command("--restore-db",bad,missing).returncode!=0 and not missing.exists()
+        assert command("--restore-db",bad,missing,hashlib.sha256(badsnap.read_bytes()).hexdigest()).returncode!=0 and not missing.exists()
         assert not list(root.glob(".snapshot-*"))
         assert hashlib.sha256(snap.read_bytes()).digest()==before
         report["corrupt_schema_symlink_and_existing_destination_refused"]=True
@@ -220,7 +239,7 @@ try:
         with oversized_snap.open("wb") as f:
             f.truncate(cap+1)
         oversized_snap.chmod(0o600)
-        rejected=command("--restore-db",oversized,missing)
+        rejected=command("--restore-db",oversized,missing,trusted)
         assert rejected.returncode!=0 and b"unsafe or oversized database file" in rejected.stderr
         assert not missing.exists() and oversized_snap.stat().st_size==cap+1
         oversized_snap.unlink()
@@ -228,14 +247,31 @@ try:
         oversized_snap.chmod(0o600)
         side=oversized/"snapshot.sqlite3-wal"
         side.touch(mode=0o600)
-        rejected=command("--restore-db",oversized,missing)
+        rejected=command("--restore-db",oversized,missing,trusted)
         assert rejected.returncode!=0 and b"destination or sidecar already exists" in rejected.stderr
         assert side.exists() and not missing.exists()
         side.unlink()
-        assert command("--restore-db",oversized,root/"bounded-restored").returncode==0
+        assert command("--restore-db",oversized,root/"bounded-restored",trusted).returncode==0
+        assert (root/"bounded-restored"/"recovery-pending").exists()
+        assert command(root/"bounded-restored","0").returncode!=0
+        report["all_restore_paths_require_digest_and_activation"]=True
         assert hashlib.sha256(oversized_snap.read_bytes()).digest()==before
         assert not list(root.glob(".snapshot-*"))
         report["snapshot_size_and_sidecar_admission_recovery"]=True
+        changed=root/"changed"
+        changed.mkdir(mode=0o700)
+        changed_snap=changed/"snapshot.sqlite3"
+        changed_snap.write_bytes(snap.read_bytes())
+        changed_snap.chmod(0o600)
+        with closing(sqlite3.connect(changed_snap)) as db:
+            db.execute("UPDATE devices SET name='modified snapshot'")
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchone()==("ok",)
+        for source,digest in [(changed,trusted),(backup,"0"*64),(backup,"invalid")]:
+            rejected=command("--restore-db-verified",source,missing,digest)
+            assert rejected.returncode!=0 and not missing.exists()
+            assert not list(root.glob(".snapshot-*"))
+        report["trusted_snapshot_digest_and_valid_tamper_rejection"]=True
 finally:
     evidence.parent.mkdir(parents=True,exist_ok=True)
     evidence.write_text(json.dumps(report,indent=2),encoding="utf-8")
