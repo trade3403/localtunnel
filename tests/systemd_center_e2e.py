@@ -13,7 +13,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
 from publish_candidate import publish
-from center_pair import register, select_offline, upgrade_center
+from center_pair import register, select_offline, upgrade_center, recover_center
 
 def run(*args, **kw):
     return subprocess.check_output(args, text=True, timeout=30, **kw).strip()
@@ -170,6 +170,48 @@ def main():
             assert upgrade_center(store,pairs[0],pairs[1],unit,user,confirmation,pair_healthy) is False
             assert os.readlink(store/"center-pair-current")==pairs[0]
             assert pair_healthy(pairs[0])
+            # Kill a real maintenance process after creating the pending link,
+            # before the atomic pointer replacement. Kernel releases its locks.
+            import signal
+            from unittest.mock import patch
+            from center_maintenance_journal import read as read_journal
+            child=os.fork()
+            if child==0:
+                replace=os.replace
+                def interrupted_replace(src,dst,*args,**kwargs):
+                    if Path(dst)==store/"center-pair-current":
+                        os.kill(os.getpid(),signal.SIGKILL)
+                    return replace(src,dst,*args,**kwargs)
+                try:
+                    with patch("center_pair.os.replace",side_effect=interrupted_replace):
+                        upgrade_center(store,pairs[0],pairs[1],unit,user,confirmation,pair_healthy)
+                finally:
+                    os._exit(1)
+            deadline=time.monotonic()+90
+            while True:
+                finished,status=os.waitpid(child,os.WNOHANG)
+                if finished:
+                    break
+                if time.monotonic()>=deadline:
+                    os.kill(child,signal.SIGKILL)
+                    os.waitpid(child,0)
+                    raise AssertionError("maintenance interruption timeout")
+                time.sleep(.1)
+            assert os.WIFSIGNALED(status) and os.WTERMSIG(status)==signal.SIGKILL
+            assert read_journal(store)["phase"]=="switching"
+            assert os.readlink(store/"center-pair-current")==pairs[0]
+            assert os.readlink(store/"center-pair-pending")==pairs[1]
+            assert recover_center(store,unit,user,confirmation,pair_healthy) is False
+            assert read_journal(store)["phase"]=="rolled_back"
+            assert not os.path.lexists(store/"center-pair-pending")
+            assert os.readlink(store/"center-pair-current")==pairs[0]
+            assert pair_healthy(pairs[0])
+            try:
+                recover_center(store,unit,user,confirmation,pair_healthy)
+            except ValueError as exc:
+                assert "no matching incomplete" in str(exc)
+            else:
+                raise AssertionError("terminal transaction recovered again")
             run("systemctl","stop",unit)
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
