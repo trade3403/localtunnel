@@ -287,10 +287,42 @@ def main():
             assert cross_healthy(new_pair)
             assert read_journal(store)["phase"]=="committed"
             run("systemctl","stop",unit)
+            # Return to the old pair while ingress remains fenced, then
+            # inject a real systemd failure before the new executable starts.
+            run("systemctl","mask",unit)
+            run("systemctl","daemon-reload")
+            select_offline(store,new_pair,old_pair,unit,user,confirmation)
+            fail_hook.write_text("import os, sys\n"
+                + "sys.exit(int(os.readlink("+repr(str(store/"center-pair-current"))+")=="+repr(new_pair)+"))\n")
+            with unit_path.open("a") as out:
+                out.write(f"\n[Service]\nExecStartPre=/usr/bin/python3 {fail_hook}\n")
+            run("systemctl","unmask",unit)
+            run("systemctl","daemon-reload")
+            run("systemctl","start",unit)
+            assert cross_healthy(old_pair)
+            previous_pid=pid()
+            assert upgrade_center(store,old_pair,new_pair,unit,user,confirmation,cross_healthy) is False
+            assert os.readlink(store/"center-pair-current")==old_pair
+            assert read_journal(store)["phase"]=="rolled_back"
+            assert not os.path.lexists(store/"center-pair-pending")
+            assert cross_healthy(old_pair) and pid()!=previous_pid
+            run("systemctl","stop",unit)
+            # Both databases remain independently admissible; the rollback
+            # must never downgrade the migrated database in place.
+            from center_pair import check_pair_database, read_pair
+            check_pair_database(store,read_pair(store,old_pair),user)
+            check_pair_database(store,read_pair(store,new_pair),user)
+            from historical_center_upgrade import inspect
+            old_ledger,old_nodes=inspect(old_dest/"control.sqlite3")
+            new_ledger,new_nodes=inspect(new_dest/"control.sqlite3")
+            assert new_ledger[:len(old_ledger)]==old_ledger
+            assert len(old_nodes)==len(new_nodes)==1
+            assert old_nodes[0][:2]==new_nodes[0][:2]
+            assert old_nodes[0][2]==1 and new_nodes[0][2]==0
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
                 private_state=True, immutable_to_service=True, crash_restart=True, manual_restart=True,
-                stop=True, independent_relay_tree=True, real_cross_build_switch=True), indent=2))
+                stop=True, independent_relay_tree=True, real_cross_build_switch=True, real_cross_build_rollback=True), indent=2))
         finally:
             subprocess.run(["systemctl", "stop", unit], timeout=30, check=False)
             unit_path.unlink(missing_ok=True)
