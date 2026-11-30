@@ -224,6 +224,70 @@ def upgrade_center(root, old, new, unit, user, confirmation, healthy):
         advance(root,record,"committed")
         return True
 
+
+def recover_center(root, unit, user, confirmation, healthy):
+    """Explicit operator recovery of an interrupted maintenance, never resume it.
+
+    Ingress and external data planes must remain fenced by the operator.
+    A terminal journal cannot authorize a second recovery.
+    """
+    from center_maintenance_journal import read, advance, TERMINAL
+    from relay_maintenance_lock import maintenance_lock
+    from upgrade_relay_candidate import stop_mask, start
+    if (os.geteuid()!=0 or
+            not re.fullmatch(r"localtunnel-center(?:-[a-z0-9]+)?\.service",unit) or
+            confirmation!="old_center_and_all_data_planes_stopped_leases_expired_ports_clean"):
+        raise ValueError("invalid center maintenance context")
+    root=Path(os.path.abspath(root))
+    private_dir(root)
+    with maintenance_lock(root):
+        record=read(root)
+        if not record or record["phase"] in TERMINAL or record["unit"]!=unit or record["user"]!=user:
+            raise ValueError("no matching incomplete center maintenance")
+        old,new=record["old"],record["new"]
+        for name in (old,new):
+            pair=read_pair(root,name)
+            verify(root,"center",pair["commit"])
+        stop_mask(unit)
+        offline_center(unit)
+        with stage_lock(root):
+            current=root/"center-pair-current"
+            pending=root/"center-pair-pending"
+            if not current.is_symlink() or current.lstat().st_uid!=0:
+                raise ValueError("unsafe current pair")
+            selected=os.readlink(current)
+            allowed={"prepared":(old,), "stopping":(old,), "switching":(old,new),
+                     "starting":(new,), "rolling_back":(old,new), "restoring":(old,)}
+            if selected not in allowed[record["phase"]]:
+                raise ValueError("current pair inconsistent with journal")
+            if os.path.lexists(pending):
+                target={"switching":new,"rolling_back":old}.get(record["phase"])
+                if (target is None or not pending.is_symlink() or pending.lstat().st_uid!=0
+                        or os.readlink(pending)!=target or selected==target):
+                    raise ValueError("unexpected pending pair")
+                pending.unlink()
+                sync_dir(root)
+            advance(root,record,"rolling_back")
+        # The operator must serialize other installation commands, as for upgrade.
+        if selected==new:
+            select_offline(root,new,old,unit,user,confirmation)
+        else:
+            check_pair_database(root,read_pair(root,old),user)
+        offline_center(unit)
+        if not current.is_symlink() or current.lstat().st_uid!=0 or os.readlink(current)!=old:
+            raise ValueError("recovered pair changed")
+        advance(root,record,"restoring")
+        try:
+            start(unit)
+            if not healthy(old):
+                raise RuntimeError("recovered center unhealthy")
+        except Exception:
+            stop_mask(unit)
+            offline_center(unit)
+            raise
+        advance(root,record,"rolled_back")
+        return False
+
 if __name__=="__main__":
     import sys
     if len(sys.argv)!=3:
