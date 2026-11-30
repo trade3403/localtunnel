@@ -131,7 +131,7 @@ def main():
             run("systemctl","daemon-reload")
             run("systemctl","start",unit)
             wait(ready)
-            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\\0")
+            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\x00")
             assert str(dirs[1]).encode() in actual and str(dirs[0]).encode() not in actual
             run("systemctl","stop",unit)
             run("systemctl","mask",unit)
@@ -143,7 +143,7 @@ def main():
                 run("systemctl","daemon-reload")
             run("systemctl","start",unit)
             wait(ready)
-            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\\0")
+            actual=(Path("/proc")/str(pid())/"cmdline").read_bytes().split(b"\x00")
             assert str(dirs[0]).encode() in actual and str(dirs[1]).encode() not in actual
             run("systemctl","stop",unit)
             evidence.parent.mkdir(parents=True, exist_ok=True)
