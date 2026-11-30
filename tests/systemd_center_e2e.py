@@ -213,10 +213,84 @@ def main():
             else:
                 raise AssertionError("terminal transaction recovered again")
             run("systemctl","stop",unit)
+            # Historical server fixture only: package the independently built
+            # historical executable with current ancillary test assets. This is
+            # NOT a historical distribution or a deliverable package.
+            from center_pair import HISTORICAL_CENTER
+            from stage_candidate import stage
+            sys.path.insert(0,str(ROOT/"tests"))
+            from release_candidate import build
+            historical=Path(sys.argv[4]).resolve()
+            provenance=json.loads((evidence.parent/"historical-build.json").read_text())
+            assert provenance["historical_commit"]==HISTORICAL_CENTER
+            assert provenance["current_commit"]==sha
+            assert hashlib.sha256(historical.read_bytes()).hexdigest()==provenance["historical_binary_sha256"]
+            current_binary=store/("center-"+sha)/"bin/localtunnel-server"
+            assert hashlib.sha256(current_binary.read_bytes()).hexdigest()==provenance["current_binary_sha256"]
+            version=store/("center-"+sha)
+            files={p.relative_to(version).as_posix():(p.read_bytes(),p.stat().st_mode&0o777)
+                   for p in version.rglob("*") if p.is_file() and p.name!="manifest.json"}
+            files["bin/localtunnel-server"]=(historical.read_bytes(),0o755)
+            data,_=build("center",HISTORICAL_CENTER,files)
+            fixture=root/"historical-fixture.tar.gz"
+            fixture.write_bytes(data)
+            stage(fixture,store,"center",HISTORICAL_CENTER,hashlib.sha256(data).hexdigest()).chmod(0o755)
+            old_binary=store/("center-"+HISTORICAL_CENTER)/"bin/localtunnel-server"
+            # Prepare genuine old state and its migrated copy as the service user.
+            workspace=root/"migration"
+            workspace.mkdir(mode=0o700)
+            os.chown(workspace,uid,int(run("id","-g",user)))
+            old_gen,new_gen="3"*32,"4"*32
+            old_state,new_state=workspace/("state-"+old_gen),workspace/("state-"+new_gen)
+            old_state.mkdir(mode=0o700)
+            os.chown(old_state,uid,int(run("id","-g",user)))
+            def as_user(binary,*args):
+                return run("runuser","-u",user,"--",str(binary),*map(str,args))
+            as_user(old_binary,"--add-node",old_state,"cross-build fixture")
+            backup=workspace/"backup"
+            as_user(old_binary,"--backup-db",old_state,backup)
+            trusted=hashlib.sha256((backup/"snapshot.sqlite3").read_bytes()).hexdigest()
+            as_user(current_binary,"--upgrade-db-snapshot",backup,new_state,trusted)
+            as_user(current_binary,"--activate-restored-db",new_state,confirmation)
+            # Move both states below root-owned ancestry for the launcher.
+            old_dest,new_dest=root/old_state.name,root/new_state.name
+            old_state.rename(old_dest)
+            new_state.rename(new_dest)
+            old_pair=register(store,HISTORICAL_CENTER,old_gen,old_dest)
+            new_pair=register(store,sha,new_gen,new_dest)
+            run("systemctl","mask",unit)
+            run("systemctl","daemon-reload")
+            select_offline(store,pairs[0],old_pair,unit,user,confirmation)
+            # Remove previous deliberate failure hook; retain all sandboxing.
+            unit_path.write_text("\n".join(line for line in lines if not line.startswith("ReadWritePaths="))
+                                 +"\n[Service]\nReadWritePaths="+str(old_dest)+" "+str(new_dest)+"\n")
+            run("systemctl","unmask",unit)
+            run("systemctl","daemon-reload")
+            run("systemctl","start",unit)
+            def cross_healthy(name):
+                executable,directory=(old_binary,old_dest) if name==old_pair else (current_binary,new_dest)
+                def matches():
+                    try:
+                        proc=Path("/proc")/str(pid())
+                        return (proc.stat().st_uid==uid and (proc/"exe").resolve(strict=True)==executable
+                                and str(directory).encode() in (proc/"cmdline").read_bytes().split(bytes([0]))
+                                and ready())
+                    except OSError:
+                        return False
+                try:
+                    wait(matches)
+                    return True
+                except AssertionError:
+                    return False
+            assert cross_healthy(old_pair)
+            assert upgrade_center(store,old_pair,new_pair,unit,user,confirmation,cross_healthy) is True
+            assert cross_healthy(new_pair)
+            assert read_journal(store)["phase"]=="committed"
+            run("systemctl","stop",unit)
             evidence.parent.mkdir(parents=True, exist_ok=True)
             evidence.write_text(json.dumps(dict(real_systemd_center=True, nonroot_runtime=True,
                 private_state=True, immutable_to_service=True, crash_restart=True, manual_restart=True,
-                stop=True, independent_relay_tree=True), indent=2))
+                stop=True, independent_relay_tree=True, real_cross_build_switch=True), indent=2))
         finally:
             subprocess.run(["systemctl", "stop", unit], timeout=30, check=False)
             unit_path.unlink(missing_ok=True)
