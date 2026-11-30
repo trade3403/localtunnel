@@ -8,6 +8,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"deploy"))
+from center_pair import database_preflight, HISTORICAL_CENTER
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -42,6 +44,9 @@ def main():
         snap=backup/"snapshot.sqlite3"
         trusted=digest(snap)
         old_hash=digest(live/"control.sqlite3")
+        assert build["historical_commit"]==HISTORICAL_CENTER
+        database_preflight(old,live,HISTORICAL_CENTER)
+        assert digest(live/"control.sqlite3")==old_hash
         before,nodes=inspect(snap)
         assert before and all(row[1]==1 for row in before)
         assert nodes==[(node,"historical fixture",1)]
@@ -62,6 +67,26 @@ def main():
         invoke(new,"--check-db-version",upgraded)
         assert digest(snap)==trusted
         assert digest(live/"control.sqlite3")==old_hash
+        database_preflight(new,upgraded,build["current_commit"])
+        # Never fall back to historical backup for an unknown commit.
+        try:
+            database_preflight(old,live,"0"*40)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("unknown historical version admitted")
+        sidecar=live/"control.sqlite3-wal"
+        sidecar.touch(mode=0o600)
+        try:
+            try:
+                database_preflight(old,live,HISTORICAL_CENTER)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("historical sidecar admitted")
+        finally:
+            sidecar.unlink()
+        assert digest(live/"control.sqlite3")==old_hash
         assert not list(root.glob(".snapshot-*"))
         evidence.write_text(json.dumps(dict(
             historical_commit=build["historical_commit"],current_commit=build["current_commit"],
@@ -70,7 +95,8 @@ def main():
             new_migrations=len(after)-len(before),
             distinct_binaries=True,real_historical_snapshot=True,
             source_unchanged=True,invalid_digest_rejected=True,
-            inventory_preserved=True,nodes_disabled=True,activation_required=True),indent=2))
+            inventory_preserved=True,nodes_disabled=True,activation_required=True,
+            historical_preflight=True,unknown_version_rejected=True,sidecar_rejected=True),indent=2))
 
 if __name__=="__main__":
     main()
