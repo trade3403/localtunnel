@@ -175,6 +175,7 @@ def upgrade_center(root, old, new, unit, user, confirmation, healthy):
     throughout, including rollback, and serialize other installation commands.
     healthy(pair_name) must confirm the actual service identity and readiness.
     """
+    from center_maintenance_journal import begin, advance
     from relay_maintenance_lock import maintenance_lock
     from upgrade_relay_candidate import stop_mask, start
     if (os.geteuid()!=0 or
@@ -192,19 +193,24 @@ def upgrade_center(root, old, new, unit, user, confirmation, healthy):
             verify(root,"center",pair["commit"])
         if systemctl("show","-p","ActiveState","--value",unit)!="active" or not healthy(old):
             raise ValueError("expected healthy old service")
+        record=begin(root,old,new,unit,user)
+        advance(root,record,"stopping")
         stop_mask(unit)
         offline_center(unit)
+        advance(root,record,"switching")
         # Selection errors leave the service stopped; do not guess pointer state.
         select_offline(root,old,new,unit,user,confirmation)
+        advance(root,record,"starting")
         try:
             start(unit)
             if not healthy(new):
                 raise RuntimeError("new center unhealthy")
-            return True
         except Exception:
+            advance(root,record,"rolling_back")
             stop_mask(unit)
             offline_center(unit)
             select_offline(root,new,old,unit,user,confirmation)
+            advance(root,record,"restoring")
             try:
                 start(unit)
                 if not healthy(old):
@@ -213,7 +219,10 @@ def upgrade_center(root, old, new, unit, user, confirmation, healthy):
                 stop_mask(unit)
                 offline_center(unit)
                 raise
+            advance(root,record,"rolled_back")
             return False
+        advance(root,record,"committed")
+        return True
 
 if __name__=="__main__":
     import sys
