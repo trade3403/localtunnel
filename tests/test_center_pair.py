@@ -50,4 +50,27 @@ class PairTests(unittest.TestCase):
                 self.assertEqual(offline.call_count,2)
                 self.assertEqual(check.call_count,2)
             self.assertEqual(os.readlink(root/"center-pair-current"),p2)
+    def test_maintenance_journal(self):
+        from center_maintenance_journal import begin, advance, read, NAME
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            old="center-pair-"+"a"*40+"-"+"1"*32
+            new="center-pair-"+"b"*40+"-"+"2"*32
+            args=(root,old,new,"localtunnel-center.service","service-user")
+            record=begin(*args)
+            self.assertEqual(read(root),record)
+            self.assertEqual((root/NAME).stat().st_mode & 0o777,0o600)
+            with self.assertRaises(ValueError): begin(*args)
+            with self.assertRaises(ValueError): advance(root,record,"committed")
+            for phase in ("stopping","switching","starting","rolling_back","restoring","rolled_back"):
+                advance(root,record,phase)
+                self.assertEqual(read(root),record)
+            record=begin(*args)
+            for phase in ("stopping","switching","starting","committed"):
+                advance(root,record,phase)
+            (root/NAME).write_text("{}")
+            with self.assertRaises(ValueError): begin(*args)
+            (root/NAME).unlink()
+            (root/NAME).symlink_to(root/"missing")
+            with self.assertRaises(OSError): begin(*args)
 if __name__=="__main__": unittest.main()
